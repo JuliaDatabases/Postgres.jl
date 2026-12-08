@@ -499,6 +499,39 @@ function warm_allocations(f, s::String, ::Type{T}) where {T}
     return @allocations f(s, T)
 end
 
+function warm_allocations(f, s::String)
+    f(s)
+    return @allocations f(s)
+end
+
+# an interval parse as comparable data: each period with its type, or the
+# error with its message
+function interval_outcome(f, s::String)
+    try
+        v = f(s)
+        v isa Dates.CompoundPeriod && return (typeof(v), [(typeof(p), Dates.value(p)) for p in v.periods])
+        return (typeof(v), Dates.value(v))
+    catch err
+        return (typeof(err), sprint(showerror, err))
+    end
+end
+
+# interval text as the server renders it with IntervalStyle=postgres
+function random_postgres_interval(rng::AbstractRNG)
+    amount() = string(rand(rng, ("", "-", "+")), rand(rng, (0, 1, 12, 365, rand(rng, 0:10^9))))
+    fields = String[]
+    rand(rng, Bool) && push!(fields, string(amount(), rand(rng, (" year", " years"))))
+    rand(rng, Bool) && push!(fields, string(amount(), rand(rng, (" mon", " mons"))))
+    rand(rng, Bool) && push!(fields, string(amount(), rand(rng, (" day", " days"))))
+    if isempty(fields) || rand(rng, Bool)
+        time = string(rand(rng, ("", "-", "+")), lpad(rand(rng, 0:10^5), 2, '0'), ":",
+            lpad(rand(rng, 0:59), 2, '0'), ":", lpad(rand(rng, 0:59), 2, '0'))
+        rand(rng, Bool) && (time *= "." * String(rand(rng, '0':'9', rand(rng, 1:8))))
+        push!(fields, time)
+    end
+    return join(fields, " ")
+end
+
 include("timestamps.jl")
 include("decimals.jl")
 include("result_decoding.jl")
@@ -873,6 +906,47 @@ include("trim_compile_tests.jl")
         # to a zero interval
         for foreign in ("+1 +2:00:00", "1 2:00:00", "P1DT2H", "PT0S", "@ 1 day 2 hours", "1-2")
             @test_throws Postgres.PostgresInterfaceError Postgres.API.parse_interval(foreign)
+        end
+        # mixed signs, sub-millisecond fractions, single fields and the widest values
+        @test interval_outcome(Postgres.API.parse_interval, "-1 days +02:03:04") ==
+            (Dates.CompoundPeriod, [(Dates.Day, -1), (Dates.Hour, 2), (Dates.Minute, 3), (Dates.Second, 4)])
+        @test interval_outcome(Postgres.API.parse_interval, "1 year -2 mons +3 days -04:05:06.789") ==
+            (Dates.CompoundPeriod, [(Dates.Year, 1), (Dates.Month, -2), (Dates.Day, 3), (Dates.Hour, -4),
+                (Dates.Minute, -5), (Dates.Second, -6), (Dates.Millisecond, -789)])
+        @test interval_outcome(Postgres.API.parse_interval, "00:00:00.1234567") ==
+            (Dates.CompoundPeriod, [(Dates.Millisecond, 123), (Dates.Microsecond, 456)])
+        @test interval_outcome(Postgres.API.parse_interval, "2562047788:00:54.775807") ==
+            (Dates.CompoundPeriod, [(Dates.Hour, 2562047788), (Dates.Second, 54), (Dates.Millisecond, 775), (Dates.Microsecond, 807)])
+        @test interval_outcome(Postgres.API.parse_interval, "-00:00:00.000001") == (Dates.Microsecond, -1)
+        @test interval_outcome(Postgres.API.parse_interval, "00:00:00.5") == (Dates.Millisecond, 500)
+        @test interval_outcome(Postgres.API.parse_interval, "-00:00:00") == (Dates.Millisecond, 0)
+        @test interval_outcome(Postgres.API.parse_interval, "0 days") == (Dates.Day, 0)
+        @test interval_outcome(Postgres.API.parse_interval, "-178000000 years") == (Dates.Year, -178000000)
+        # The server's own rendering takes the single-pass path, which must give
+        # what the general parser gives; any other text, and every error, is the
+        # general parser's.
+        rendered = ["00:00:00", "-1 days +02:03:04", "1 year 2 mons 3 days 04:05:06.789", "00:01:23.456",
+            "178000000 years", "-2147483648 days", "100 years 11 mons 29 days 23:59:59.999999"]
+        rng = MersenneTwister(0x1186)
+        append!(rendered, [random_postgres_interval(rng) for _ in 1:2000])
+        for text in rendered
+            @test Postgres.API.parse_interval_postgres(text) !== nothing
+            @test interval_outcome(Postgres.API.parse_interval, text) == interval_outcome(Postgres.API.parse_interval_general, text)
+        end
+        for text in ("", " 1 day", "1 day ", "1  day", "1 Day", "1 week", "1 day 5", "1 days 1 day", "1 mon 1 year",
+                     "00:00:00 1 day", "00:00:00.", "1:2", "1:2:3:4", "00:00:00.12a", "9223372036854775808 days",
+                     "18446744073709551617 days", "18446744073709551617:00:00",
+                     "1 year\t2 mons", "1 día", "+1 +2:00:00", "@ 1 day 2 hours", "P1DT2H")
+            @test Postgres.API.parse_interval_postgres(text) === nothing
+            @test interval_outcome(Postgres.API.parse_interval, text) == interval_outcome(Postgres.API.parse_interval_general, text)
+        end
+        @test warm_allocations(Postgres.API.parse_interval, "00:01:23.456") <
+            warm_allocations(Postgres.API.parse_interval_general, "00:01:23.456")
+        @test warm_allocations(Postgres.API.parse_interval, "00:00:00") == 0
+        # text the single pass hands on costs no more than before
+        for text in (" 1 day", "1 Day", "1 year\t2 mons")
+            @test warm_allocations(Postgres.API.parse_interval, text) <=
+                warm_allocations(Postgres.API.parse_interval_general, text)
         end
 
         # the field-order half of DateStyle survives the correction to ISO

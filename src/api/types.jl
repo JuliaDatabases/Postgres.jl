@@ -585,7 +585,154 @@ end
 @noinline _reject_interval(val::String) =
     throw(PostgresInterfaceError("unrecognized postgres interval \"$val\"; this driver requires IntervalStyle=postgres"))
 
-function parse_interval(val::String)
+function parse_interval(val::String)::Union{Dates.Period, Dates.CompoundPeriod}
+    parsed = parse_interval_postgres(val)
+    parsed === nothing || return parsed
+    return parse_interval_general(val)
+end
+
+@inline _interval_digit(b::UInt8) = UInt8('0') <= b <= UInt8('9')
+
+# Unsigned decimal digits starting at `i`: (value, index after them), or
+# (-1, i) when there is no digit or the value could overflow Int.
+@inline function _interval_digits(s, i::Int, n::Int)
+    j = i
+    v = 0
+    while j <= n
+        b = s[j]
+        _interval_digit(b) || break
+        v > (typemax(Int) - 9) ÷ 10 && return (-1, i)
+        v = 10v + Int(b - UInt8('0'))
+        j += 1
+    end
+    return j == i ? (-1, i) : (v, j)
+end
+
+# Whether the bytes s[i:k-1] are `word`, or `word` followed by an 's'.
+@inline function _interval_unit(s, i::Int, k::Int, word::String)
+    w = codeunits(word)
+    len = k - i
+    (len == length(w) || (len == length(w) + 1 && s[k-1] == UInt8('s'))) || return false
+    for j in eachindex(w)
+        s[i+j-1] == w[j] || return false
+    end
+    return true
+end
+
+# The text the server renders with IntervalStyle=postgres (EncodeInterval in
+# PostgreSQL's datetime.c): optional "N year[s]", "N mon[s]" and "N day[s]"
+# fields in that order, then an optional [+-]h:mm:ss[.ffffff] field, all
+# separated by single spaces. One pass over the bytes, so no token vector,
+# substrings or lowercased unit strings per value. Returns `nothing` for any
+# other text, which `parse_interval_general` then handles exactly as before,
+# errors included; for text this function accepts, it returns what that
+# parser returns: the same periods, in the same order, of the same types.
+function parse_interval_postgres(val::String)
+    s = codeunits(val)
+    n = length(s)
+    n == 0 && return nothing
+    years = months = days = 0
+    hasyears = hasmonths = hasdays = false
+    hours = minutes = seconds = milliseconds = microseconds = 0
+    stage = 0 # the last unit read: 1 year, 2 mon, 3 day
+    i = 1
+    while true
+        neg = false
+        b = s[i]
+        if b == UInt8('-')
+            neg = true
+            i += 1
+        elseif b == UInt8('+')
+            i += 1
+        end
+        v, i = _interval_digits(s, i, n)
+        (v < 0 || i > n) && return nothing
+        if s[i] == UInt8(':')
+            # the time field, always last
+            sign = neg ? -1 : 1
+            m, i = _interval_digits(s, i + 1, n)
+            (m < 0 || i > n || s[i] != UInt8(':')) && return nothing
+            sec, i = _interval_digits(s, i + 1, n)
+            sec < 0 && return nothing
+            fraction_us = 0
+            if i <= n
+                s[i] == UInt8('.') || return nothing
+                i += 1
+                ndigits = 0
+                while i <= n
+                    d = s[i]
+                    _interval_digit(d) || return nothing
+                    ndigits += 1
+                    # digits past the sixth are below a microsecond; the
+                    # general parser drops them too
+                    ndigits <= 6 && (fraction_us = 10fraction_us + Int(d - UInt8('0')))
+                    i += 1
+                end
+                ndigits == 0 && return nothing
+                for _ in ndigits+1:6
+                    fraction_us *= 10
+                end
+            end
+            hours = sign * v
+            minutes = sign * m
+            seconds = sign * sec
+            ms, us = divrem(fraction_us, 1_000)
+            milliseconds = sign * ms
+            microseconds = sign * us
+            break
+        end
+        s[i] == UInt8(' ') || return nothing
+        i += 1
+        k = i
+        while k <= n && s[k] != UInt8(' ')
+            k += 1
+        end
+        amount = neg ? -v : v
+        if stage < 1 && _interval_unit(s, i, k, "year")
+            years, hasyears, stage = amount, true, 1
+        elseif stage < 2 && _interval_unit(s, i, k, "mon")
+            months, hasmonths, stage = amount, true, 2
+        elseif stage < 3 && _interval_unit(s, i, k, "day")
+            days, hasdays, stage = amount, true, 3
+        else
+            return nothing
+        end
+        k > n && break
+        i = k + 1
+        i > n && return nothing
+    end
+    count = Int(hasyears) + Int(hasmonths) + Int(hasdays) + Int(hours != 0) + Int(minutes != 0) +
+        Int(seconds != 0) + Int(milliseconds != 0) + Int(microseconds != 0)
+    # only a time field, of zeros: the genuine zero interval
+    count == 0 && return Dates.Millisecond(0)
+    if count == 1
+        hasyears && return Dates.Year(years)
+        hasmonths && return Dates.Month(months)
+        hasdays && return Dates.Day(days)
+        hours != 0 && return Dates.Hour(hours)
+        minutes != 0 && return Dates.Minute(minutes)
+        seconds != 0 && return Dates.Second(seconds)
+        milliseconds != 0 && return Dates.Millisecond(milliseconds)
+        return Dates.Microsecond(microseconds)
+    end
+    # as in parse_interval_general: n=0 construction skips CompoundPeriod's
+    # canonicalize loop, and the periods are already canonical
+    cp = Dates.CompoundPeriod(Dates.Period[])
+    periods = cp.periods
+    resize!(periods, count)
+    j = 0
+    hasyears && (periods[j += 1] = Dates.Year(years))
+    hasmonths && (periods[j += 1] = Dates.Month(months))
+    hasdays && (periods[j += 1] = Dates.Day(days))
+    hours != 0 && (periods[j += 1] = Dates.Hour(hours))
+    minutes != 0 && (periods[j += 1] = Dates.Minute(minutes))
+    seconds != 0 && (periods[j += 1] = Dates.Second(seconds))
+    milliseconds != 0 && (periods[j += 1] = Dates.Millisecond(milliseconds))
+    microseconds != 0 && (periods[j += 1] = Dates.Microsecond(microseconds))
+    return cp
+end
+
+function parse_interval_general(val::String)
     tokens = split(strip(val))
     periods = Dates.Period[]
     # whether any token was understood; distinguishes a real zero interval
