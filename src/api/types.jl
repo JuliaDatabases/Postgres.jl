@@ -907,7 +907,9 @@ function parse_boolean(val::Union{String, AbstractVector{UInt8}})
 end
 
 # DataRow supplies contiguous, bounds-checked views. Copy only at the boundary
-# where a parser or result needs an owned String.
+# where a parser or result needs an owned String. No value parse_value returns
+# may keep a reference to the view's memory: makeresult reads every row of a
+# result into the same buffer (ReusedRowBuffer).
 const FieldBytes = SubArray{UInt8, 1, Vector{UInt8}, Tuple{UnitRange{Int}}, true}
 _field_text(val::String) = val
 _field_text(val::FieldBytes) = GC.@preserve val unsafe_string(pointer(val), length(val))

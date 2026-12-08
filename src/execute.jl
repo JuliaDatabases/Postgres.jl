@@ -430,11 +430,17 @@ function makeresult(e::API.Exec)
     types = Type[API.juliatype(x -> x, i, e.type_registry) for i in typeIds]
     lookup = Dict(x => i for (i, x) in enumerate(names))
     rows = ResultRow[]
-    StructUtils.applyeach(e.style, e) do i, row
+    # one closure for every row, pointed at each row's data in turn
+    closure = RowClosure(Any[], types, 1)
+    # parse_value copies text before a value leaves it, so no row keeps a
+    # reference to its message's bytes and one buffer can carry them all
+    StructUtils.applyeach(e.style, API.ReusedRowBuffer() do i, row
         data = Vector{Any}(undef, length(names))
-        StructUtils.applyeach(e.style, RowClosure(data, types, 1), row)
+        closure.data = data
+        closure.i = 1
+        StructUtils.applyeach(e.style, closure, row)
         push!(rows, ResultRow(data, names, types, lookup, i))
-    end
+    end, e)
     return Result(names, types, rows, e.command_tag[], e.rows_affected[])
 end
 

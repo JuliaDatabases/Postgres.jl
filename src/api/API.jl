@@ -1134,6 +1134,25 @@ function rows_affected_from_command_tag(tag::String)
     end
 end
 
+# A row consumer that keeps nothing of a DataRow's bytes once it returns (every
+# value it keeps is decoded to an owned value) can have each row's message read
+# into one buffer in turn, instead of a new one per row.
+struct ReusedRowBuffer{F}
+    f::F
+    buf::Vector{UInt8}
+end
+ReusedRowBuffer(f) = ReusedRowBuffer(f, UInt8[])
+(r::ReusedRowBuffer)(i, row) = r.f(i, row)
+
+readrow!(f, socket, len) = read(socket, len)
+
+# as `read(socket, len)`: the bytes that arrived, short only at EOF
+function readrow!(r::ReusedRowBuffer, socket, len)
+    # emptied first, so growing it copies none of the previous row's bytes
+    buf = resize!(empty!(r.buf), len)
+    return resize!(buf, readbytes!(socket, buf, len))
+end
+
 function StructUtils.applyeach(::AbstractPostgresStyle, f, e::Exec)
     nrows = 0
     server_error = nothing
@@ -1152,7 +1171,7 @@ function StructUtils.applyeach(::AbstractPostgresStyle, f, e::Exec)
             elseif mt == UInt8('D')
                 nrows += 1
                 if consumer_error === nothing
-                    row = DataRow(read(e.socket, len), e.names, e.typeIds, e.type_registry)
+                    row = DataRow(readrow!(f, e.socket, len), e.names, e.typeIds, e.type_registry)
                     try
                         f(nrows, row)
                     catch err
