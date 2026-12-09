@@ -502,6 +502,7 @@ end
 include("timestamps.jl")
 include("decimals.jl")
 include("result_decoding.jl")
+include("result_ownership.jl")
 include("gssapi.jl")
 include("isvalid_fake_server.jl")
 include("execute_fake_server.jl")
@@ -1430,6 +1431,7 @@ include("trim_compile_tests.jl")
                     end
                     DBInterface.close!(stmt)
                 end
+                test_result_ownership(conn, cfg)
                 @testset "Type Parsing" begin
                     id, expected = setup_types(conn)
                     row = only(Tables.rowtable(DBInterface.execute(conn, raw"SELECT * FROM types_test WHERE id = $1", (id,))))
