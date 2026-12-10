@@ -92,6 +92,28 @@ end
 StructUtils.lift(::DecodingStyle, ::Type{Int64}, value::Int32) = Int64(value) + 1, nothing
 
 function test_result_decoding()
+    @testset "Column types widen for every value type a column takes" begin
+        # two columns whose values change type row to row, as a custom parser's
+        # can, with a type already seen coming back after others
+        types = Type[Int64, Int64]
+        checked = Any[nothing for _ in types]
+        rows = ((1, "x"), ("a", 2), (2, nothing), (nothing, 3.0), ("b", "y"),
+                (3.0, 4), (4, "z"), ("c", nothing), (nothing, 5), (5.0, 6.0))
+        for row in rows
+            data = Any[nothing, nothing]
+            closure = Postgres.RowClosure(data, types, 1, checked)
+            closure(:a, row[1])
+            closure(:b, row[2])
+            for j in 1:2
+                expected = row[j] === nothing ? missing : row[j]
+                @test isequal(data[j], expected)
+                @test expected isa types[j]
+            end
+        end
+        @test types[1] == Union{Int64, String, Missing, Float64}
+        @test types[2] == Union{Int64, String, Missing, Float64}
+    end
+
     @testset "Bounded scalar decoding" begin
         cases = ((21, Int16, ["-32768", "32767", "0", "+12", " 12 "]),
                  (23, Int32, ["-2147483648", "2147483647", "-0", "42"]),
