@@ -502,6 +502,7 @@ end
 include("timestamps.jl")
 include("decimals.jl")
 include("result_decoding.jl")
+include("result_ownership.jl")
 include("gssapi.jl")
 include("isvalid_fake_server.jl")
 include("execute_fake_server.jl")
@@ -1407,6 +1408,30 @@ include("trim_compile_tests.jl")
                     @test Postgres.command_tag(update_res) == "UPDATE 2"
                     @test Postgres.rows_affected(update_res) == 2
                 end
+                @testset "Result rows outlive the bytes of later rows" begin
+                    # rows shrink as the result goes on, so each message
+                    # lands over the start of the bytes of every row before it
+                    sql = raw"""SELECT repeat('α', 61 - i) || i AS text, i AS n,
+                                       ('{"k":"' || repeat('β', i) || '"}')::json AS json,
+                                       array[repeat('γ', 61 - i), i::text] AS texts,
+                                       decode(repeat('ff', 61 - i), 'hex') AS bytes,
+                                       (61 - i) * interval '1 day 00:00:01.5' AS span
+                                FROM generate_series(1, 60) i ORDER BY i"""
+                    stmt = DBInterface.prepare(conn, sql)
+                    for res in (DBInterface.execute(conn, sql), DBInterface.execute(stmt))
+                        @test length(res) == 60
+                        for (i, row) in enumerate(res)
+                            @test row.text == repeat('α', 61 - i) * string(i)
+                            @test row.n == i
+                            @test JSON.parse(row.json)["k"] == repeat('β', i)
+                            @test row.texts == [repeat('γ', 61 - i), string(i)]
+                            @test row.bytes == fill(0xff, 61 - i)
+                            @test Dates.toms(row.span) == (61 - i) * (86_400_000 + 1_500)
+                        end
+                    end
+                    DBInterface.close!(stmt)
+                end
+                test_result_ownership(conn, cfg)
                 @testset "Type Parsing" begin
                     id, expected = setup_types(conn)
                     row = only(Tables.rowtable(DBInterface.execute(conn, raw"SELECT * FROM types_test WHERE id = $1", (id,))))
