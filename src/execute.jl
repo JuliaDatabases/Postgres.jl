@@ -296,6 +296,9 @@ Base.close(cursor::Cursor) = DBInterface.close!(cursor)
 
 _param(x::AbstractString)::String = String(x)
 _param(x)::String = string(x)
+# PostgreSQL has no half precision type. Float16's shortest text can
+# round to a different value in both real and double precision.
+_param(x::Float16)::String = string(Float64(x))
 # Same text as `string(x)`, whose Dates formatting is not trim-safe.
 _param(x::Date)::String = string(string(year(x); pad=4), '-', string(month(x); pad=2), '-', string(day(x); pad=2))
 function _param(x::DateTime)::String

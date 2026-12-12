@@ -173,6 +173,9 @@ rows = Tables.rowtable(DBInterface.execute(conn, raw"SELECT $1::int + $2::int AS
 @show only(rows).total
 ```
 
+`Float16` parameters and values sent by `Postgres.load!` are widened before
+formatting so that `real` and `double precision` preserve their numeric value.
+
 Prepared statements can be created explicitly. Postgres.jl caches their named
 backend statements with LRU eviction while returning an independent handle to
 each caller. Set `statement_cache_maxsize=0` to disable this cache.

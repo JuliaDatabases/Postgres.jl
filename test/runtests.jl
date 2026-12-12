@@ -1605,6 +1605,16 @@ include("trim_compile_tests.jl")
                     @test json_row.raw == "[1, 2]"
                 end
 
+                @testset "Float16 parameters" begin
+                    x = Float16(0.1)
+                    vals = Union{Missing, Float16}[x, missing, nextfloat(zero(Float16)), -0.0, Inf, NaN]
+                    sql = raw"SELECT $1::real AS a, $2::double precision AS b, $3::real[] AS c"
+                    row = only(DBInterface.execute(conn, sql, (x, x, vals)))
+                    @test row.a === Float32(x)
+                    @test row.b === Float64(x)
+                    @test isequal(row.c, vals)
+                end
+
                 @testset "Binary Array Round Trips" begin
                     rng = MersenneTwister(0xb17ea)
                     stmt = DBInterface.prepare(conn, raw"SELECT $1::bytea[] AS value")
@@ -2788,14 +2798,15 @@ include("trim_compile_tests.jl")
                            amt = [DataDecimals.Decimal64{2}("12.34"), DataDecimals.Decimal64{2}("-0.01")],
                            bytes = [UInt8[0x00, 0x5c, 0xff], UInt8[]],
                            arr = [[1, 2], Int[]], sarr = [["a\tb", "c\\d", "e\"f"], String[]],
-                           iv = [Dates.CompoundPeriod(Month(1), Day(2)), Dates.CompoundPeriod(Second(3))])
+                           iv = [Dates.CompoundPeriod(Month(1), Day(2)), Dates.CompoundPeriod(Second(3))],
+                           half = Float16[0.1, nextfloat(zero(Float16))])
                     @test Postgres.load!(tbl, conn, "load_test") == "\"load_test\""
                     coltype(table, column) = only(DBInterface.execute(conn, raw"""
                         SELECT format_type(atttypid, atttypmod) AS t FROM pg_attribute
                         WHERE attrelid = to_regclass($1) AND attname = $2""", (table, column))).t
                     @test [coltype("load_test", String(k)) for k in keys(tbl)] == ["smallint", "integer", "bigint",
                         "double precision", "boolean", "text", "text", "date", "timestamp(3) without time zone",
-                        "timestamp without time zone", "uuid", "numeric(18,2)", "bytea", "bigint[]", "text[]", "interval"]
+                        "timestamp without time zone", "uuid", "numeric(18,2)", "bytea", "bigint[]", "text[]", "interval", "real"]
                     back = Tables.columntable(DBInterface.execute(conn, "SELECT * FROM load_test ORDER BY i64"))
                     for k in keys(tbl)
                         @test isequal(collect(back[k]), collect(tbl[k]))
