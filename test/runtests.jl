@@ -1792,7 +1792,7 @@ include("trim_compile_tests.jl")
                             parser=(s, _) -> s == "i" ? Int : Float64)
                         type_sql = "SELECT s FROM (VALUES (1, 'i'::text), (2, 'f'::text)) vals(id, s) ORDER BY id"
                         type_res = DBInterface.execute(type_conn, type_sql)
-                        @test Tables.schema(type_res).types == (DataType,)
+                        @test Tables.schema(type_res).types == (Union{Type{Int}, DataType},)
                         @test all(row -> row.s isa Tables.schema(type_res).types[1], type_res)
                         @test Tables.columntable(type_res).s == [Int, Float64]
                         # both rows in one batch; a cursor has no Tables.schema,
@@ -1800,7 +1800,7 @@ include("trim_compile_tests.jl")
                         type_cur = Postgres.cursor(type_conn, type_sql; fetchsize=2)
                         type_rows = collect(type_cur)
                         @test [row.s for row in type_rows] == [Int, Float64]
-                        @test Postgres.gettypes(type_rows[1])[1] === DataType
+                        @test Postgres.gettypes(type_rows[1])[1] == Union{Type{Int}, DataType}
                         @test all(row -> row.s isa Postgres.gettypes(row)[1], type_rows)
                         DBInterface.close!(type_cur)
                     finally

@@ -128,7 +128,10 @@ function test_result_decoding()
                 @test data[1] === v
                 @test v isa types[1]
             end
-            @test types[1] === widened
+            # compare with the union the closure builds: whether it simplifies
+            # to `widened` depends on the Julia version (`Type{Int} <: DataType`
+            # holds on 1.10–1.13, not on 1.14.0-beta2)
+            @test types[1] == Union{T, widened}
         end
     end
 
