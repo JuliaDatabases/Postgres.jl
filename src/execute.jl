@@ -430,7 +430,9 @@ end
             @inbounds if !(v isa f.types[f.i])
                 @inbounds f.types[f.i] = Union{f.types[f.i], T}
             end
-            @inbounds f.checked[f.i] = T
+            # a value that is itself a type is the exception: `Int` and
+            # `Float64` share `DataType`, but only `Int` isa `Type{Int}`
+            @inbounds f.checked[f.i] = v isa Type ? nothing : T
         end
         @inbounds f.data[f.i] = v
     end

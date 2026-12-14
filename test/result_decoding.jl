@@ -114,6 +114,24 @@ function test_result_decoding()
         @test types[2] == Union{Int64, String, Missing, Float64}
     end
 
+    @testset "Column types widen for a type value of a different kind" begin
+        # `Int` and `Float64` share `typeof`, `DataType`, but only `Int` isa
+        # `Type{Int}`, so the second value must still be checked; likewise
+        # `Vector` and `Set`, both `UnionAll`, under `Type{Vector}`
+        for (T, vals, widened) in ((Type{Int}, (Int, Float64), DataType),
+                                   (Type{Vector}, (Vector, Set), UnionAll))
+            types = Type[T]
+            checked = Any[nothing]
+            for v in vals
+                data = Any[nothing]
+                Postgres.RowClosure(data, types, 1, checked)(:a, v)
+                @test data[1] === v
+                @test v isa types[1]
+            end
+            @test types[1] === widened
+        end
+    end
+
     @testset "Bounded scalar decoding" begin
         cases = ((21, Int16, ["-32768", "32767", "0", "+12", " 12 "]),
                  (23, Int32, ["-2147483648", "2147483647", "-0", "42"]),
