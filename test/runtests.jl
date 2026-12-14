@@ -499,9 +499,43 @@ function warm_allocations(f, s::String, ::Type{T}) where {T}
     return @allocations f(s, T)
 end
 
+function warm_allocations(f, s::String)
+    f(s)
+    return @allocations f(s)
+end
+
+# an interval parse as comparable data: each period with its type, or the
+# error with its message
+function interval_outcome(f, s::String)
+    try
+        v = f(s)
+        v isa Dates.CompoundPeriod && return (typeof(v), [(typeof(p), Dates.value(p)) for p in v.periods])
+        return (typeof(v), Dates.value(v))
+    catch err
+        return (typeof(err), sprint(showerror, err))
+    end
+end
+
+# interval text as the server renders it with IntervalStyle=postgres
+function random_postgres_interval(rng::AbstractRNG)
+    amount() = string(rand(rng, ("", "-", "+")), rand(rng, (0, 1, 12, 365, rand(rng, 0:10^9))))
+    fields = String[]
+    rand(rng, Bool) && push!(fields, string(amount(), rand(rng, (" year", " years"))))
+    rand(rng, Bool) && push!(fields, string(amount(), rand(rng, (" mon", " mons"))))
+    rand(rng, Bool) && push!(fields, string(amount(), rand(rng, (" day", " days"))))
+    if isempty(fields) || rand(rng, Bool)
+        time = string(rand(rng, ("", "-", "+")), lpad(rand(rng, 0:10^5), 2, '0'), ":",
+            lpad(rand(rng, 0:59), 2, '0'), ":", lpad(rand(rng, 0:59), 2, '0'))
+        rand(rng, Bool) && (time *= "." * String(rand(rng, '0':'9', rand(rng, 1:8))))
+        push!(fields, time)
+    end
+    return join(fields, " ")
+end
+
 include("timestamps.jl")
 include("decimals.jl")
 include("result_decoding.jl")
+include("result_ownership.jl")
 include("gssapi.jl")
 include("isvalid_fake_server.jl")
 include("execute_fake_server.jl")
@@ -873,6 +907,47 @@ include("trim_compile_tests.jl")
         # to a zero interval
         for foreign in ("+1 +2:00:00", "1 2:00:00", "P1DT2H", "PT0S", "@ 1 day 2 hours", "1-2")
             @test_throws Postgres.PostgresInterfaceError Postgres.API.parse_interval(foreign)
+        end
+        # mixed signs, sub-millisecond fractions, single fields and the widest values
+        @test interval_outcome(Postgres.API.parse_interval, "-1 days +02:03:04") ==
+            (Dates.CompoundPeriod, [(Dates.Day, -1), (Dates.Hour, 2), (Dates.Minute, 3), (Dates.Second, 4)])
+        @test interval_outcome(Postgres.API.parse_interval, "1 year -2 mons +3 days -04:05:06.789") ==
+            (Dates.CompoundPeriod, [(Dates.Year, 1), (Dates.Month, -2), (Dates.Day, 3), (Dates.Hour, -4),
+                (Dates.Minute, -5), (Dates.Second, -6), (Dates.Millisecond, -789)])
+        @test interval_outcome(Postgres.API.parse_interval, "00:00:00.1234567") ==
+            (Dates.CompoundPeriod, [(Dates.Millisecond, 123), (Dates.Microsecond, 456)])
+        @test interval_outcome(Postgres.API.parse_interval, "2562047788:00:54.775807") ==
+            (Dates.CompoundPeriod, [(Dates.Hour, 2562047788), (Dates.Second, 54), (Dates.Millisecond, 775), (Dates.Microsecond, 807)])
+        @test interval_outcome(Postgres.API.parse_interval, "-00:00:00.000001") == (Dates.Microsecond, -1)
+        @test interval_outcome(Postgres.API.parse_interval, "00:00:00.5") == (Dates.Millisecond, 500)
+        @test interval_outcome(Postgres.API.parse_interval, "-00:00:00") == (Dates.Millisecond, 0)
+        @test interval_outcome(Postgres.API.parse_interval, "0 days") == (Dates.Day, 0)
+        @test interval_outcome(Postgres.API.parse_interval, "-178000000 years") == (Dates.Year, -178000000)
+        # The server's own rendering takes the single-pass path, which must give
+        # what the general parser gives; any other text, and every error, is the
+        # general parser's.
+        rendered = ["00:00:00", "-1 days +02:03:04", "1 year 2 mons 3 days 04:05:06.789", "00:01:23.456",
+            "178000000 years", "-2147483648 days", "100 years 11 mons 29 days 23:59:59.999999"]
+        rng = MersenneTwister(0x1186)
+        append!(rendered, [random_postgres_interval(rng) for _ in 1:2000])
+        for text in rendered
+            @test Postgres.API.parse_interval_postgres(text) !== nothing
+            @test interval_outcome(Postgres.API.parse_interval, text) == interval_outcome(Postgres.API.parse_interval_general, text)
+        end
+        for text in ("", " 1 day", "1 day ", "1  day", "1 Day", "1 week", "1 day 5", "1 days 1 day", "1 mon 1 year",
+                     "00:00:00 1 day", "00:00:00.", "1:2", "1:2:3:4", "00:00:00.12a", "9223372036854775808 days",
+                     "18446744073709551617 days", "18446744073709551617:00:00",
+                     "1 year\t2 mons", "1 día", "+1 +2:00:00", "@ 1 day 2 hours", "P1DT2H")
+            @test Postgres.API.parse_interval_postgres(text) === nothing
+            @test interval_outcome(Postgres.API.parse_interval, text) == interval_outcome(Postgres.API.parse_interval_general, text)
+        end
+        @test warm_allocations(Postgres.API.parse_interval, "00:01:23.456") <
+            warm_allocations(Postgres.API.parse_interval_general, "00:01:23.456")
+        @test warm_allocations(Postgres.API.parse_interval, "00:00:00") == 0
+        # text the single pass hands on costs no more than before
+        for text in (" 1 day", "1 Day", "1 year\t2 mons")
+            @test warm_allocations(Postgres.API.parse_interval, text) <=
+                warm_allocations(Postgres.API.parse_interval_general, text)
         end
 
         # the field-order half of DateStyle survives the correction to ISO
@@ -1407,6 +1482,30 @@ include("trim_compile_tests.jl")
                     @test Postgres.command_tag(update_res) == "UPDATE 2"
                     @test Postgres.rows_affected(update_res) == 2
                 end
+                @testset "Result rows outlive the bytes of later rows" begin
+                    # rows shrink as the result goes on, so each message
+                    # lands over the start of the bytes of every row before it
+                    sql = raw"""SELECT repeat('α', 61 - i) || i AS text, i AS n,
+                                       ('{"k":"' || repeat('β', i) || '"}')::json AS json,
+                                       array[repeat('γ', 61 - i), i::text] AS texts,
+                                       decode(repeat('ff', 61 - i), 'hex') AS bytes,
+                                       (61 - i) * interval '1 day 00:00:01.5' AS span
+                                FROM generate_series(1, 60) i ORDER BY i"""
+                    stmt = DBInterface.prepare(conn, sql)
+                    for res in (DBInterface.execute(conn, sql), DBInterface.execute(stmt))
+                        @test length(res) == 60
+                        for (i, row) in enumerate(res)
+                            @test row.text == repeat('α', 61 - i) * string(i)
+                            @test row.n == i
+                            @test JSON.parse(row.json)["k"] == repeat('β', i)
+                            @test row.texts == [repeat('γ', 61 - i), string(i)]
+                            @test row.bytes == fill(0xff, 61 - i)
+                            @test Dates.toms(row.span) == (61 - i) * (86_400_000 + 1_500)
+                        end
+                    end
+                    DBInterface.close!(stmt)
+                end
+                test_result_ownership(conn, cfg)
                 @testset "Type Parsing" begin
                     id, expected = setup_types(conn)
                     row = only(Tables.rowtable(DBInterface.execute(conn, raw"SELECT * FROM types_test WHERE id = $1", (id,))))
@@ -1504,6 +1603,16 @@ include("trim_compile_tests.jl")
                     @test json_row.t == json_text
                     @test json_row.a == "{12345678901234567890.5,NULL}"
                     @test json_row.raw == "[1, 2]"
+                end
+
+                @testset "Float16 parameters" begin
+                    x = Float16(0.1)
+                    vals = Union{Missing, Float16}[x, missing, nextfloat(zero(Float16)), -0.0, Inf, NaN]
+                    sql = raw"SELECT $1::real AS a, $2::double precision AS b, $3::real[] AS c"
+                    row = only(DBInterface.execute(conn, sql, (x, x, vals)))
+                    @test row.a === Float32(x)
+                    @test row.b === Float64(x)
+                    @test isequal(row.c, vals)
                 end
 
                 @testset "Binary Array Round Trips" begin
@@ -2689,14 +2798,15 @@ include("trim_compile_tests.jl")
                            amt = [DataDecimals.Decimal64{2}("12.34"), DataDecimals.Decimal64{2}("-0.01")],
                            bytes = [UInt8[0x00, 0x5c, 0xff], UInt8[]],
                            arr = [[1, 2], Int[]], sarr = [["a\tb", "c\\d", "e\"f"], String[]],
-                           iv = [Dates.CompoundPeriod(Month(1), Day(2)), Dates.CompoundPeriod(Second(3))])
+                           iv = [Dates.CompoundPeriod(Month(1), Day(2)), Dates.CompoundPeriod(Second(3))],
+                           half = Float16[0.1, nextfloat(zero(Float16))])
                     @test Postgres.load!(tbl, conn, "load_test") == "\"load_test\""
                     coltype(table, column) = only(DBInterface.execute(conn, raw"""
                         SELECT format_type(atttypid, atttypmod) AS t FROM pg_attribute
                         WHERE attrelid = to_regclass($1) AND attname = $2""", (table, column))).t
                     @test [coltype("load_test", String(k)) for k in keys(tbl)] == ["smallint", "integer", "bigint",
                         "double precision", "boolean", "text", "text", "date", "timestamp(3) without time zone",
-                        "timestamp without time zone", "uuid", "numeric(18,2)", "bytea", "bigint[]", "text[]", "interval"]
+                        "timestamp without time zone", "uuid", "numeric(18,2)", "bytea", "bigint[]", "text[]", "interval", "real"]
                     back = Tables.columntable(DBInterface.execute(conn, "SELECT * FROM load_test ORDER BY i64"))
                     for k in keys(tbl)
                         @test isequal(collect(back[k]), collect(tbl[k]))

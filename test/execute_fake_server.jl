@@ -15,6 +15,17 @@ end
 no_data_replies(tag) = vcat(pgmsg('1', UInt8[]), pgmsg('t', UInt8[0x00, 0x00]), pgmsg('n', UInt8[]),
                             pgmsg('2', UInt8[]), pgmsg('C', vcat(Vector{UInt8}(tag), 0x00)), pgmsg('Z', [UInt8('I')]))
 
+# the replies to one unnamed statement returning `rows` of text-format `cols`
+# ((name, oid) pairs); without `complete`, the stream stops after the rows
+be16(x::Integer) = reinterpret(UInt8, [hton(Int16(x))])
+row_description(cols) = pgmsg('T', vcat(be16(length(cols)),
+    [vcat(Vector{UInt8}(name), 0x00, be32(0), be16(0), be32(oid), be16(-1), be32(-1), be16(0)) for (name, oid) in cols]...))
+data_row(values) = pgmsg('D', vcat(be16(length(values)),
+    [value === nothing ? be32(-1) : vcat(be32(sizeof(value)), Vector{UInt8}(value)) for value in values]...))
+rows_replies(cols, rows; complete=true) = vcat(pgmsg('1', UInt8[]), pgmsg('t', UInt8[0x00, 0x00]), row_description(cols),
+    pgmsg('2', UInt8[]), [data_row(row) for row in rows]...,
+    complete ? vcat(pgmsg('C', vcat(Vector{UInt8}("SELECT $(length(rows))"), 0x00)), pgmsg('Z', [UInt8('I')])) : UInt8[])
+
 execute_connection(port; reconnect=false) = Postgres.Connection(host="127.0.0.1", port=port, user="u", dbname="db",
                                                                sslmode="disable", gssencmode="disable", reconnect=reconnect)
 
@@ -147,6 +158,49 @@ function test_execute_fake_server()
             @test Postgres.command_tag(DBInterface.execute(conn, "DO \$\$ BEGIN END \$\$")) == "DO"
             @test accepted[] == 1
             close(conn)
+        end
+    end
+
+    @testset "result rows outlive the bytes of later rows" begin
+        cols = [("t", 25), ("n", 23), ("j", 114), ("a", 1009), ("b", 17), ("u", 2950), ("ts", 1114)]
+        row(i) = (repeat("α", 61 - i) * string(i), string(i), "{\"k\":\"" * repeat("β", i) * "\"}",
+                  "{" * repeat("γ", 61 - i) * "," * string(i) * "}", "\\x" * repeat("ff", 61 - i),
+                  string(UUID(UInt128(i))), "2020-01-01 00:00:0$(i % 10).$(i)")
+        # messages shrink, grow past every earlier one, then shrink again
+        order = vcat(1:60, 60:-1:1, 1:2:60)
+        bad_row3 = [row(1), row(2), (row(3)[1], "x", row(3)[3:end]...), row(4)]
+        with_fake_server(serve_idle(sock -> begin
+            read_unnamed_segment(sock)
+            send(sock, rows_replies(cols, [row(i) for i in order]))
+            read_unnamed_segment(sock)
+            send(sock, rows_replies(cols, bad_row3))
+            read_unnamed_segment(sock)
+            send(sock, rows_replies(cols, [row(5)]))
+            read_unnamed_segment(sock)
+            replies = rows_replies(cols, [row(1), row(2)]; complete=false)
+            send(sock, replies[1:end-20])
+            close(sock)
+        end)) do port, accepted
+            conn = execute_connection(port)
+            res = DBInterface.execute(conn, "SELECT")
+            @test length(res) == length(order)
+            for (r, i) in zip(res, order)
+                expected = row(i)
+                @test r.t == expected[1]
+                @test r.n == i
+                @test JSON.parse(r.j)["k"] == repeat("β", i)
+                @test r.a == [repeat("γ", 61 - i), string(i)]
+                @test r.b == fill(0xff, 61 - i)
+                @test r.u == UUID(UInt128(i))
+                @test r.ts == Postgres.API.pg_parse_timestamp(expected[7])
+            end
+            # a value that fails to decode leaves the connection usable
+            @test_throws ArgumentError DBInterface.execute(conn, "SELECT")
+            @test isopen(conn)
+            @test only(DBInterface.execute(conn, "SELECT")).t == row(5)[1]
+            # a row cut short by the connection closing
+            @test_throws EOFError DBInterface.execute(conn, "SELECT")
+            @test !isopen(conn)
         end
     end
 end

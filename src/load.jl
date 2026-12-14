@@ -38,6 +38,7 @@ copyescape(b::UInt8) = b == UInt8('\\') ? UInt8('\\') : b == UInt8('\n') ? UInt8
                        b == UInt8('\r') ? UInt8('r') : b == UInt8('\t') ? UInt8('t') : 0x00
 
 # Numbers print the same text as `_param` without building a String.
+copytext!(io::IOBuffer, x::Float16) = print(io, Float64(x))
 copytext!(io::IOBuffer, x::Union{Integer, AbstractFloat}) = print(io, x)
 
 function copytext!(io::IOBuffer, x)
