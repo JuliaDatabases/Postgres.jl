@@ -26,7 +26,7 @@ end
 function untyped(row)
     data = Vector{Any}(undef, length(row.names))
     types = Type[Any for _ in row.names]
-    StructUtils.applyeach(STYLE, Postgres.RowClosure(data, types, 1), row)
+    StructUtils.applyeach(STYLE, Postgres.RowClosure(data, types, 1, Any[nothing for _ in row.names]), row)
     return data
 end
 typed(row) = StructUtils.make(BENCH_ROW, row, STYLE)
