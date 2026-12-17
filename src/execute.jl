@@ -575,6 +575,27 @@ function Base.iterate(cursor::Cursor, state=nothing)
     return row, nothing
 end
 
+# Binding and sending a statement are independent of the requested result
+# type. Keep a single copy of this code for callers decoding many row types.
+@noinline function exec_prepared!(stmt::Statement, params, style, actual_debug::Bool)
+    # check that connection/statement are ok
+    checkstmt(stmt)
+    return try
+        bind_params!(stmt.params, params, stmt.sql)
+        API.exec(style, stmt.conn.socket, stmt.name, stmt.params,
+                 stmt.names, stmt.typeIds, stmt.conn.type_registry,
+                 actual_debug, 0, stmt.conn.server_parameters)
+    catch err
+        err isa API.Error && discard_rejected_statement!(stmt, err)
+        rethrow()
+    finally
+        # Bound strings can contain credentials or personal data. The
+        # vector must be cleared even if local parameter validation or
+        # the server Bind fails.
+        fill!(stmt.params, missing)
+    end
+end
+
 function DBInterface.execute(stmt::Statement, params=nothing, ::Type{T}=Any; debug::Bool=false) where {T}
     style = stmt.conn.style
     actual_debug = debug || stmt.conn.debug
@@ -583,22 +604,7 @@ function DBInterface.execute(stmt::Statement, params=nothing, ::Type{T}=Any; deb
     result = nothing
     try
         @lock stmt.conn.lock begin
-            # check that connection/statement are ok
-            checkstmt(stmt)
-            e = try
-                bind_params!(stmt.params, params, stmt.sql)
-                API.exec(style, stmt.conn.socket, stmt.name, stmt.params,
-                             stmt.names, stmt.typeIds, stmt.conn.type_registry,
-                             actual_debug, 0, stmt.conn.server_parameters)
-            catch err
-                err isa API.Error && discard_rejected_statement!(stmt, err)
-                rethrow()
-            finally
-                # Bound strings can contain credentials or personal data. The
-                # vector must be cleared even if local parameter validation or
-                # the server Bind fails.
-                fill!(stmt.params, missing)
-            end
+            e = exec_prepared!(stmt, params, style, actual_debug)
             # in a finally: a failed statement still drained to ReadyForQuery
             # and its status is authoritative.
             try
