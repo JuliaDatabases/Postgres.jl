@@ -575,16 +575,18 @@ function Base.iterate(cursor::Cursor, state=nothing)
     return row, nothing
 end
 
-# Binding and sending a statement are independent of the requested result
-# type. Keep a single copy of this code for callers decoding many row types.
-@noinline function exec_prepared!(stmt::Statement, params, style, actual_debug::Bool)
+# Bind `params` to a prepared statement and send it. The caller holds the
+# connection's lock. None of this depends on the result type, so it is kept out
+# of `DBInterface.execute`, which is compiled once for every result type.
+@noinline function exec_prepared!(stmt::Statement, params, debug::Bool)
     # check that connection/statement are ok
     checkstmt(stmt)
+    conn = stmt.conn
     return try
         bind_params!(stmt.params, params, stmt.sql)
-        API.exec(style, stmt.conn.socket, stmt.name, stmt.params,
-                 stmt.names, stmt.typeIds, stmt.conn.type_registry,
-                 actual_debug, 0, stmt.conn.server_parameters)
+        API.exec(conn.style, conn.socket, stmt.name, stmt.params,
+                 stmt.names, stmt.typeIds, conn.type_registry,
+                 debug, 0, conn.server_parameters)
     catch err
         err isa API.Error && discard_rejected_statement!(stmt, err)
         rethrow()
@@ -604,7 +606,7 @@ function DBInterface.execute(stmt::Statement, params=nothing, ::Type{T}=Any; deb
     result = nothing
     try
         @lock stmt.conn.lock begin
-            e = exec_prepared!(stmt, params, style, actual_debug)
+            e = exec_prepared!(stmt, params, actual_debug)
             # in a finally: a failed statement still drained to ReadyForQuery
             # and its status is authoritative.
             try
