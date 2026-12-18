@@ -1405,6 +1405,18 @@ include("trim_compile_tests.jl")
                     @test res[1].val == 1
                     @test all(ismissing, stmt.params)
 
+                    # The same statement can be decoded into different row types.
+                    # A conversion failure must drain it before the next execution.
+                    series = DBInterface.prepare(conn, raw"SELECT i AS x, 'row' AS s FROM generate_series(1, $1::int) i")
+                    @test_throws InexactError DBInterface.execute(series, (200,), Vector{Int8Row})
+                    @test all(ismissing, series.params)
+                    wide = DBInterface.execute(series, (200,), Vector{@NamedTuple{x::Int, s::String}})
+                    @test length(wide) == 200
+                    @test last(wide) == (x=200, s="row")
+                    @test only(DBInterface.execute(series, (1,), Vector{Int8Row})).x === Int8(1)
+                    @test all(ismissing, series.params)
+                    DBInterface.close!(series)
+
                     failing_stmt = DBInterface.prepare(conn, raw"SELECT 10 / $1::int AS val")
                     @test_throws Postgres.API.Error DBInterface.execute(failing_stmt, (0,))
                     @test all(ismissing, failing_stmt.params)

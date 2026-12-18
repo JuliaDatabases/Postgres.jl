@@ -203,6 +203,29 @@ function test_execute_fake_server()
             @test !isopen(conn)
         end
     end
+
+    @testset "a protocol error in a result closes the connection" begin
+        cases = (
+            ("an unknown message type", pgmsg('W', UInt8[1, 2, 3]), "unexpected message type 'W'"),
+            ("a malformed ReadyForQuery", pgmsg('Z', UInt8['I', 0x00]), "invalid ReadyForQuery"),
+        )
+        for (label, bad, text) in cases, T in (Any, Vector{@NamedTuple{n::Int}})
+            @testset "$label, result type $T" begin
+                with_fake_server(serve_idle(sock -> begin
+                    read_unnamed_segment(sock)
+                    send(sock, vcat(rows_replies([("n", 23)], [("1",)]; complete=false), bad))
+                    drain(sock)
+                end)) do port, accepted
+                    conn = execute_connection(port)
+                    err = connect_err(() -> DBInterface.execute(conn, "SELECT", nothing, T))
+                    @test err isa Postgres.API.Error
+                    @test occursin(text, errtext(err))
+                    # the stream position is unknown: the socket must not be reused
+                    @test !isopen(conn)
+                end
+            end
+        end
+    end
 end
 
 # A NOTIFY that arrives while the connection is idle is read by whatever the

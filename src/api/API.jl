@@ -363,7 +363,7 @@ function _contains_code(mt::UInt8, codes::Tuple)
     return mt == UInt8(first(codes)) || _contains_code(mt, Base.tail(codes))
 end
 
-function skipbytes!(io::IO, n::Integer)
+@noinline function skipbytes!(io::IO, n::Integer)
     remaining = Int(n)
     remaining <= 0 && return nothing
     buf = Vector{UInt8}(undef, min(SKIP_BUFFER_SIZE, remaining))
@@ -1144,13 +1144,62 @@ end
 ReusedRowBuffer(f) = ReusedRowBuffer(f, UInt8[])
 (r::ReusedRowBuffer)(i, row) = r.f(i, row)
 
-readrow!(f, socket, len) = read(socket, len)
+# A new vector for each row, for a consumer that may keep the bytes. The call
+# stays out of line because the result loop that makes it is compiled once for
+# every row consumer type.
+readrow!(f, socket, len) = @noinline read(socket, len)
 
 # as `read(socket, len)`: the bytes that arrived, short only at EOF
 function readrow!(r::ReusedRowBuffer, socket, len)
     # emptied first, so growing it copies none of the previous row's bytes
     buf = resize!(empty!(r.buf), len)
     return resize!(buf, readbytes!(socket, buf, len))
+end
+
+# Handle one message of a statement's result that is neither a data row nor an
+# error. The result loop is compiled once for every row consumer type, so
+# everything that does not depend on the consumer lives here, compiled once.
+# The caller still stops at ReadyForQuery ('Z') and remembers a COPY response
+# ('G' or 'H'), which it reports once the result is drained.
+@noinline function handle_result_message!(e::Exec, mt::UInt8, len)
+    if mt == UInt8('Z')
+        e.tx_status[] = read_ready_status(e.socket, len)
+    elseif mt == UInt8('C')
+        # command complete
+        tag = commandComplete(len, e.socket)
+        e.command_tag[] = tag
+        e.rows_affected[] = rows_affected_from_command_tag(tag)
+    elseif mt == UInt8('S')
+        parameterStatus!(e.server_parameters, len, e.socket)
+    elseif mt == UInt8('T') || mt == UInt8('n') || mt == UInt8('I')
+        # row description / no data / empty query response
+        skipbytes!(e.socket, len)
+    elseif mt == UInt8('G')
+        # CopyInResponse: the statement was a COPY ... FROM STDIN, which
+        # execute doesn't support. Abort the copy with CopyFail so the
+        # server returns to ready and the connection stays usable; the
+        # caller throws a clear client error. A fresh Sync must follow:
+        # the one sent with Bind/Execute was ignored during copy-in
+        # mode, and the aborted extended-query sequence only reaches
+        # ReadyForQuery once a Sync arrives after the error.
+        skipbytes!(e.socket, len)
+        writemessages(e.socket, e.debug, ('f', "COPY FROM STDIN is not supported via execute"), ('S',))
+    elseif mt == UInt8('H') || mt == UInt8('d') || mt == UInt8('c')
+        # CopyOutResponse/CopyData/CopyDone: drain the copy-out stream
+        # through ReadyForQuery; the caller throws a clear client error
+        skipbytes!(e.socket, len)
+    elseif mt == UInt8('A')
+        # notification response
+        notification = notificationResponse(len, e.socket)
+        notification_callback(e.style, notification)
+    elseif mt == UInt8('N')
+        # notice response
+        notice = noticeResponse(len, e.socket)
+        notice_callback(e.style, notice)
+    else
+        throw(Error("unexpected message type '$(Char(mt))' from server; connection protocol state is corrupted"))
+    end
+    return
 end
 
 function StructUtils.applyeach(::AbstractPostgresStyle, f, e::Exec)
@@ -1165,9 +1214,6 @@ function StructUtils.applyeach(::AbstractPostgresStyle, f, e::Exec)
             if mt == UInt8('E')
                 # error; keep reading until ready-for-query, thrown below
                 server_error = errorResponse(len, e.socket, e.debug)
-            elseif mt == UInt8('Z')
-                e.tx_status[] = read_ready_status(e.socket, len)
-                break
             elseif mt == UInt8('D')
                 nrows += 1
                 if consumer_error === nothing
@@ -1183,42 +1229,11 @@ function StructUtils.applyeach(::AbstractPostgresStyle, f, e::Exec)
                 else
                     skipbytes!(e.socket, len)
                 end
-            elseif mt == UInt8('C')
-                # command complete
-                tag = commandComplete(len, e.socket)
-                e.command_tag[] = tag
-                e.rows_affected[] = rows_affected_from_command_tag(tag)
-            elseif mt == UInt8('S')
-                parameterStatus!(e.server_parameters, len, e.socket)
-            elseif mt == UInt8('T') || mt == UInt8('n') || mt == UInt8('I')
-                # row description / no data / empty query response
-                skipbytes!(e.socket, len)
-            elseif mt == UInt8('G')
-                # CopyInResponse: the statement was a COPY ... FROM STDIN, which
-                # execute doesn't support. Abort the copy with CopyFail so the
-                # server returns to ready and the connection stays usable; a
-                # clear client error is thrown below. A fresh Sync must follow:
-                # the one sent with Bind/Execute was ignored during copy-in
-                # mode, and the aborted extended-query sequence only reaches
-                # ReadyForQuery once a Sync arrives after the error.
-                skipbytes!(e.socket, len)
-                copy_in_statement = true
-                writemessages(e.socket, e.debug, ('f', "COPY FROM STDIN is not supported via execute"), ('S',))
-            elseif mt == UInt8('H') || mt == UInt8('d') || mt == UInt8('c')
-                # CopyOutResponse/CopyData/CopyDone: drain the copy-out stream
-                # through ReadyForQuery; a clear client error is thrown below
-                mt == UInt8('H') && (copy_out_statement = true)
-                skipbytes!(e.socket, len)
-            elseif mt == UInt8('A')
-                # notification response
-                notification = notificationResponse(len, e.socket)
-                notification_callback(e.style, notification)
-            elseif mt == UInt8('N')
-                # notice response
-                notice = noticeResponse(len, e.socket)
-                notice_callback(e.style, notice)
             else
-                throw(Error("unexpected message type '$(Char(mt))' from server; connection protocol state is corrupted"))
+                handle_result_message!(e, mt, len)
+                mt == UInt8('Z') && break
+                copy_in_statement |= mt == UInt8('G')
+                copy_out_statement |= mt == UInt8('H')
             end
         end
     catch
