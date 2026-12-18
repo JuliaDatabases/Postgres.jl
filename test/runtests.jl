@@ -900,6 +900,13 @@ include("trim_compile_tests.jl")
 
         @test Postgres.API.parse_interval("1 year 2 mons 3 days 04:05:06.789") == Dates.CompoundPeriod(Dates.Year(1), Dates.Month(2), Dates.Day(3), Dates.Hour(4), Dates.Minute(5), Dates.Second(6), Dates.Millisecond(789))
         @test Postgres.API.parse_interval("-04:05:06.789") == Dates.CompoundPeriod(Dates.Hour(-4), Dates.Minute(-5), Dates.Second(-6), Dates.Millisecond(-789))
+        # Both decoders build a fresh, independently owned list of units.
+        for decode in (Postgres.API.parse_interval_postgres, Postgres.API.parse_interval_general)
+            first_value = decode("2 days 03:00:00")
+            second_value = decode("2 days 03:00:00")
+            @test Dates.periods(first_value) !== Dates.periods(second_value)
+            @test Dates.periods(first_value) == Dates.Period[Dates.Day(2), Dates.Hour(3)]
+        end
         # a genuine zero interval renders as "00:00:00" in the postgres style
         @test Postgres.API.parse_interval("00:00:00") == Dates.Millisecond(0)
         # text in an IntervalStyle this parser can't read (a mid-session SET

@@ -715,10 +715,12 @@ function parse_interval_postgres(val::String)
         milliseconds != 0 && return Dates.Millisecond(milliseconds)
         return Dates.Microsecond(microseconds)
     end
-    # as in parse_interval_general: n=0 construction skips CompoundPeriod's
-    # canonicalize loop, and the periods are already canonical
-    cp = Dates.CompoundPeriod(Dates.Period[])
-    periods = cp.periods
+    # Fill an empty CompoundPeriod in place instead of passing the units to its
+    # constructor. The constructor sorts and merges its periods through calls on
+    # abstract `Period` values, which a `--trim=safe` build cannot resolve, and
+    # these units are already unique, in descending order, with zeros omitted.
+    cp = Dates.CompoundPeriod()
+    periods = Dates.periods(cp)
     resize!(periods, count)
     j = 0
     hasyears && (periods[j += 1] = Dates.Year(years))
@@ -784,11 +786,11 @@ function parse_interval_general(val::String)
         return Dates.Millisecond(0)
     end
     length(periods) == 1 && return only(periods)
-    # n=0 construction skips CompoundPeriod's canonicalize loop (whose Period +
-    # merge is dynamic dispatch under --trim); pg interval text is already
-    # canonical: unique units, descending order, zero units omitted
-    cp = Dates.CompoundPeriod(Dates.Period[])
-    append!(cp.periods, periods)
+    # As in `parse_interval_postgres`, fill an empty CompoundPeriod in place
+    # rather than canonicalize through its constructor: PostgreSQL emits unique
+    # units in descending order with zeros omitted.
+    cp = Dates.CompoundPeriod()
+    append!(Dates.periods(cp), periods)
     return cp
 end
 
