@@ -363,7 +363,7 @@ function _contains_code(mt::UInt8, codes::Tuple)
     return mt == UInt8(first(codes)) || _contains_code(mt, Base.tail(codes))
 end
 
-function skipbytes!(io::IO, n::Integer)
+@noinline function skipbytes!(io::IO, n::Integer)
     remaining = Int(n)
     remaining <= 0 && return nothing
     buf = Vector{UInt8}(undef, min(SKIP_BUFFER_SIZE, remaining))
@@ -1146,6 +1146,7 @@ ReusedRowBuffer(f) = ReusedRowBuffer(f, UInt8[])
 
 rowbuffer(f) = nothing
 rowbuffer(r::ReusedRowBuffer) = r.buf
+# A new vector for each row, for a consumer that may keep the bytes.
 readrow!(::Nothing, socket, len) = @noinline read(socket, len)
 
 # as `read(socket, len)`: the bytes that arrived, short only at EOF
@@ -1155,8 +1156,11 @@ readrow!(::Nothing, socket, len) = @noinline read(socket, len)
     return resize!(buf, readbytes!(socket, buf, len))
 end
 
-# Keep protocol handling independent of the row consumer. Otherwise every
-# typed query gets its own copy of the command, COPY and notification paths.
+# Handle one message of a statement's result that is neither a data row nor an
+# error. The result loop is compiled once for every row consumer type, so
+# everything that does not depend on the consumer lives here, compiled once.
+# The caller still stops at ReadyForQuery ('Z') and remembers a COPY response
+# ('G' or 'H'), which it reports once the result is drained.
 @noinline function handle_result_message!(e::Exec, mt::UInt8, len)
     if mt == UInt8('Z')
         e.tx_status[] = read_ready_status(e.socket, len)
@@ -1173,8 +1177,8 @@ end
     elseif mt == UInt8('G')
         # CopyInResponse: the statement was a COPY ... FROM STDIN, which
         # execute doesn't support. Abort the copy with CopyFail so the
-        # server returns to ready and the connection stays usable; a
-        # clear client error is thrown below. A fresh Sync must follow:
+        # server returns to ready and the connection stays usable; the
+        # caller throws a clear client error. A fresh Sync must follow:
         # the one sent with Bind/Execute was ignored during copy-in
         # mode, and the aborted extended-query sequence only reaches
         # ReadyForQuery once a Sync arrives after the error.
@@ -1182,7 +1186,7 @@ end
         writemessages(e.socket, e.debug, ('f', "COPY FROM STDIN is not supported via execute"), ('S',))
     elseif mt == UInt8('H') || mt == UInt8('d') || mt == UInt8('c')
         # CopyOutResponse/CopyData/CopyDone: drain the copy-out stream
-        # through ReadyForQuery; a clear client error is thrown below
+        # through ReadyForQuery; the caller throws a clear client error
         skipbytes!(e.socket, len)
     elseif mt == UInt8('A')
         # notification response
