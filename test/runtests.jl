@@ -803,6 +803,17 @@ include("trim_compile_tests.jl")
         @test Postgres.API.commandComplete(7, IOBuffer(UInt8[codeunits("SELECT\0")...])) == "SELECT"
         @test_throws Postgres.API.Error Postgres.API.commandComplete(0, IOBuffer())
         @test_throws Postgres.API.Error Postgres.API.commandComplete(4, IOBuffer(UInt8['O', 'K', 0x00, 0x00]))
+        @test Postgres.API.commandComplete(11, IOBuffer("INSERT 0 2\0")) == "INSERT 0 2"
+        @test_throws Postgres.API.Error Postgres.API.commandComplete(3, IOBuffer("END"))
+        @testset "row counts from command tags" begin
+            for tag in ("", "   ", "BEGIN", "CREATE TABLE", "UPDATE 1x", "UPDATE $(typemax(Int))0")
+                @test Postgres.API.rows_affected_from_command_tag(tag) === nothing
+            end
+            @test Postgres.API.rows_affected_from_command_tag("SELECT 0") === 0
+            @test Postgres.API.rows_affected_from_command_tag("INSERT 0 42") === 42
+            @test Postgres.API.rows_affected_from_command_tag("UPDATE $(typemax(Int))") === typemax(Int)
+            @test Postgres.API.rows_affected_from_command_tag("  DELETE\t12  ") === 12
+        end
         let socket = IOBuffer()
             write(socket, UInt8('D'))
             write(socket, hton(Postgres.API.MAX_PREAUTH_MESSAGE_LEN + Int32(5)))
