@@ -1144,12 +1144,14 @@ end
 ReusedRowBuffer(f) = ReusedRowBuffer(f, UInt8[])
 (r::ReusedRowBuffer)(i, row) = r.f(i, row)
 
-readrow!(f, socket, len) = @noinline read(socket, len)
+rowbuffer(f) = nothing
+rowbuffer(r::ReusedRowBuffer) = r.buf
+readrow!(::Nothing, socket, len) = @noinline read(socket, len)
 
 # as `read(socket, len)`: the bytes that arrived, short only at EOF
-function readrow!(r::ReusedRowBuffer, socket, len)
+@noinline function readrow!(buf::Vector{UInt8}, socket, len)
     # emptied first, so growing it copies none of the previous row's bytes
-    buf = resize!(empty!(r.buf), len)
+    resize!(empty!(buf), len)
     return resize!(buf, readbytes!(socket, buf, len))
 end
 
@@ -1196,64 +1198,88 @@ end
     return
 end
 
+# Preserve the server error and COPY mode while delivering rows or draining
+# after a conversion failure. These belong to the statement, not to a row.
+mutable struct ResultState
+    server_error::Union{Nothing, Error}
+    copy_in::Bool
+    copy_out::Bool
+end
+
+# Only the consumer needs to specialize on the result type. Return one
+# message body at a time, or nothing once we reach ReadyForQuery.
+@noinline function read_result!(e::Exec, buf, state::ResultState, drain::Bool)
+    while true
+        mt, len = readheader(e.socket, e.debug)
+        if mt == UInt8('D')
+            if !drain
+                return readrow!(buf, e.socket, len)
+            end
+            skipbytes!(e.socket, len)
+        elseif mt == UInt8('E')
+            state.server_error = errorResponse(len, e.socket, e.debug)
+        else
+            handle_result_message!(e, mt, len)
+            mt == UInt8('Z') && return nothing
+            state.copy_in |= mt == UInt8('G')
+            state.copy_out |= mt == UInt8('H')
+        end
+    end
+end
+
+@noinline function drain_result!(e::Exec, state::ResultState)
+    try
+        read_result!(e, nothing, state, true)
+    catch
+        abort_result!(e, state)
+    end
+    finish_result(state)
+end
+
+@noinline function abort_result!(e::Exec, state::ResultState)
+    # A transport, protocol or notification callback failure can leave the
+    # stream at an unknown position. Surface any earlier server error.
+    close(e.socket)
+    state.server_error === nothing || throw(state.server_error)
+    rethrow()
+end
+
 function StructUtils.applyeach(::AbstractPostgresStyle, f, e::Exec)
+    state = ResultState(nothing, false, false)
+    buf = rowbuffer(f)
     nrows = 0
-    server_error = nothing
-    consumer_error = nothing
-    copy_in_statement = false
-    copy_out_statement = false
+    # One exception handler covers the full result. Only a failure inside
+    # the row callback leaves us at a known message boundary.
+    consuming = false
     try
         while true
-            mt, len = readheader(e.socket, e.debug)
-            if mt == UInt8('E')
-                # error; keep reading until ready-for-query, thrown below
-                server_error = errorResponse(len, e.socket, e.debug)
-            elseif mt == UInt8('D')
-                nrows += 1
-                if consumer_error === nothing
-                    row = DataRow(readrow!(f, e.socket, len), e.names, e.typeIds, e.type_registry)
-                    try
-                        f(nrows, row)
-                    catch err
-                        # the consumer failed mid-result (value conversion,
-                        # etc.); keep reading through ReadyForQuery so the
-                        # connection stays usable, then rethrow below
-                        consumer_error = err
-                    end
-                else
-                    @noinline skipbytes!(e.socket, len)
-                end
-            else
-                handle_result_message!(e, mt, len)
-                mt == UInt8('Z') && break
-                copy_in_statement |= mt == UInt8('G')
-                copy_out_statement |= mt == UInt8('H')
-            end
+            raw = read_result!(e, buf, state, false)
+            raw === nothing && break
+            nrows += 1
+            row = DataRow(raw, e.names, e.typeIds, e.type_registry)
+            consuming = true
+            f(nrows, row)
+            consuming = false
         end
     catch
-        # we bailed mid-stream (connection died, desynchronized stream, or a
-        # callback threw): the stream position is unknowable, so the
-        # connection must never be reused
-        @noinline close(e.socket)
-        # if the server sent an ErrorResponse before the connection died
-        # (e.g. the backend was terminated), surface it over the raw IO error
-        server_error === nothing || throw(server_error)
+        consuming || abort_result!(e, state)
+        # Drain first. A server error encountered during the drain takes
+        # precedence. Otherwise preserve the original callback exception.
+        drain_result!(e, state)
         rethrow()
     end
+    finish_result(state)
+end
+
+@noinline function finish_result(state::ResultState)
     # COPY misuse throws a clear client error; the stream was drained above,
     # so the connection stays usable. For copy-in the server error is just the
     # CopyFail artifact, so the client error wins; for copy-out a server error
     # is a genuine mid-stream failure (e.g. inside COPY (SELECT ...) TO
     # STDOUT) and is more informative than the misuse error.
-    copy_in_statement && throw(PostgresInterfaceError("COPY ... FROM STDIN is not supported via execute; use Postgres.copy_from"))
-    if copy_out_statement
-        server_error === nothing || throw(server_error)
-        throw(PostgresInterfaceError("COPY ... TO STDOUT is not supported via execute; use Postgres.copy_to"))
-    end
-    # server errors take precedence; otherwise surface a consumer error that
-    # aborted materialization (the stream was still drained above)
-    server_error === nothing || throw(server_error)
-    consumer_error === nothing || throw(consumer_error)
+    state.copy_in && throw(PostgresInterfaceError("COPY ... FROM STDIN is not supported via execute; use Postgres.copy_from"))
+    state.server_error === nothing || throw(state.server_error)
+    state.copy_out && throw(PostgresInterfaceError("COPY ... TO STDOUT is not supported via execute; use Postgres.copy_to"))
     return
 end
 
