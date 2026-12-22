@@ -2,7 +2,8 @@ module Postgres
 
 using DBInterface, Dates, UUIDs, Parsers, Tables, StructUtils, JSON, ConcurrentUtilities, Reseau
 
-import Durations, DataDecimals
+import Durations, DataDecimals, Sockets
+using ScopedValues: ScopedValue, @with
 
 export DBInterface
 
@@ -1528,6 +1529,8 @@ function describe(conn::Connection, table::AbstractString; schema::String="publi
     """, (table, schema)))
 end
 
+include("scoped.jl")
+
 # the supported API surface (`public` requires Julia 1.11+; the names are
 # parsed from a string so the file still loads on 1.10)
 @static if VERSION >= v"1.11"
@@ -1542,7 +1545,13 @@ end
         "command_tag, rows_affected, cancel_query!, escape_identifier, escape_literal, " *
         "get_cached_statements, clear_statement_cache!, set_statement_cache_maxsize!, " *
         "get_server_parameter, get_server_parameters, get_statement_timeout, set_statement_timeout!, " *
-        "acquire, release, with_connection, describe, isvalid"))
+        "acquire, release, with_connection, describe, isvalid, " *
+        "DBPool, DB_POOL, DB_CONNECTION, IN_TRANSACTION, QUERY_COUNTER, " *
+        "with_db_pool, with_db_connection, with_query_counter, query_count, " *
+        "current_pool, current_connection, pool_limit, pool_stats, drain!, invalidate_schema!, " *
+        "read_snapshot, savepoint, spawn_read, spawn_queryall, SpawnedRead, " *
+        "query, queryall, execute, sqlstate, constraint_name, error_brief, StatementNotRun, " *
+        "pg_date_string, pg_datetime_string"))
 end
 
 end
