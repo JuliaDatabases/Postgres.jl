@@ -23,6 +23,14 @@ within that one deadline. An attempt that runs out of time throws
 reconnects and to `cancel_query!`. It does not bound query execution; use
 `statement_timeout` for that on a direct or session-pooled connection.
 
+`statement_timeout` is enforced by the server, so it cannot help when the
+server or the network is gone. `read_timeout` covers that case: it bounds each
+wait for the server's next bytes while a statement needs them. When it runs
+out, the connection is closed and `Postgres.Error` with code `08006`
+(connection failure) is thrown. The server may still have run the statement.
+A reply that keeps arriving is never cut off, however long it takes. Sending
+is not bounded, and `wait_for_notification` has its own `timeout`.
+
 Keep a manual transaction or streaming cursor on the task that created it.
 Do not run unrelated operations on that connection until the scope ends. Use
 `ConnectionPool` to give concurrent tasks separate connections.

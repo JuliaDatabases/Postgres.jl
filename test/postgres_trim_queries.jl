@@ -68,6 +68,7 @@ function _postgres_trim_connect()
         application_name="postgres_trim",
         options="-c search_path=public -c timezone=UTC",
         statement_timeout=30_000,
+        read_timeout=60,
         statement_cache_maxsize=4,
     )
 end

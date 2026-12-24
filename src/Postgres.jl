@@ -68,7 +68,14 @@ Supported keyword arguments. All are also available as DSN/URI options except
   reconnect. Defaults to `PGOPTIONS` when built from a DSN.
 - `connect_timeout` (seconds): bounds each connection attempt, from the TCP
   connection through authentication and session setup, as one deadline
-- `statement_timeout` (milliseconds)
+- `statement_timeout` (milliseconds): the server cancels a statement that runs
+  longer
+- `read_timeout` (seconds): the longest wait for the server's next bytes while
+  a statement needs them. When it runs out, the connection is closed and
+  `Postgres.Error` is thrown, because the server or the network may be gone
+  without a word. It bounds each wait, not the whole reply. A statement that is
+  still computing sends nothing, so set `read_timeout` above
+  `statement_timeout`. Defaults to no limit.
 - `sslmode` (`"disable"`, `"prefer"` (default), `"require"`, `"verify-full"`),
   `sslrootcert`, `sslcert`, `sslkey`, `sslcapath`, and `sslservername`.
   Only `verify-full` verifies the server's certificate; `require` encrypts
@@ -162,7 +169,7 @@ mutable struct Connection{T, S <: API.AbstractPostgresStyle} <: DBInterface.Conn
     # commit/rollback must not COMMIT/ROLLBACK the caller's work
     owns_base_transaction::Bool
 
-    function Connection(; host::AbstractString="", user::AbstractString=ConnectionString.default_user(), password::Union{AbstractString, Nothing}=nothing, dbname::AbstractString="", port::Integer=5432, debug::Bool=false, reconnect::Bool=false, application_name::Union{AbstractString, Nothing}=nothing, options::Union{AbstractString, Nothing}=nothing, connect_timeout::Union{Integer, Nothing}=nothing, sslmode::Union{AbstractString, Nothing}=nothing, sslrootcert::Union{AbstractString, Nothing}=nothing, sslcert::Union{AbstractString, Nothing}=nothing, sslkey::Union{AbstractString, Nothing}=nothing, sslcapath::Union{AbstractString, Nothing}=nothing, sslservername::Union{AbstractString, Nothing}=nothing, gssencmode::Union{AbstractString, Nothing}=nothing, krbsrvname::Union{AbstractString, Nothing}=nothing, gssdelegation::Bool=false, statement_timeout::Union{Integer, Nothing}=nothing, statement_cache_maxsize::Integer=100, numeric_overflow::Symbol=:warn, style::API.AbstractPostgresStyle=PostgresStyle())
+    function Connection(; host::AbstractString="", user::AbstractString=ConnectionString.default_user(), password::Union{AbstractString, Nothing}=nothing, dbname::AbstractString="", port::Integer=5432, debug::Bool=false, reconnect::Bool=false, application_name::Union{AbstractString, Nothing}=nothing, options::Union{AbstractString, Nothing}=nothing, connect_timeout::Union{Integer, Nothing}=nothing, sslmode::Union{AbstractString, Nothing}=nothing, sslrootcert::Union{AbstractString, Nothing}=nothing, sslcert::Union{AbstractString, Nothing}=nothing, sslkey::Union{AbstractString, Nothing}=nothing, sslcapath::Union{AbstractString, Nothing}=nothing, sslservername::Union{AbstractString, Nothing}=nothing, gssencmode::Union{AbstractString, Nothing}=nothing, krbsrvname::Union{AbstractString, Nothing}=nothing, gssdelegation::Bool=false, statement_timeout::Union{Integer, Nothing}=nothing, read_timeout::Union{Integer, Nothing}=nothing, statement_cache_maxsize::Integer=100, numeric_overflow::Symbol=:warn, style::API.AbstractPostgresStyle=PostgresStyle())
         numeric_overflow in (:warn, :error) || throw(ArgumentError("numeric_overflow must be :warn or :error"))
         host = String(host)
         user = String(user)
@@ -178,6 +185,7 @@ mutable struct Connection{T, S <: API.AbstractPostgresStyle} <: DBInterface.Conn
         sslkey_val = sslkey === nothing ? nothing : String(sslkey)
         sslcapath_val = sslcapath === nothing ? nothing : String(sslcapath)
         statement_timeout_val = statement_timeout === nothing ? nothing : Int(statement_timeout)
+        read_timeout_val = read_timeout === nothing ? nothing : Int(read_timeout)
         sslservername_val = sslservername === nothing ? nothing : String(sslservername)
         gssencmode_val = gssencmode === nothing ? nothing : String(gssencmode)
         krbsrvname_val = krbsrvname === nothing ? nothing : String(krbsrvname)
@@ -199,6 +207,7 @@ mutable struct Connection{T, S <: API.AbstractPostgresStyle} <: DBInterface.Conn
         err === nothing || throw(ArgumentError(err.msg))
         maxsize = max(0, Int(statement_cache_maxsize))
         socket, pid, skey, server_params = API.connect(host, port, dbname, user, password, debug, app_name, options_val, timeout, sslmode_val, sslrootcert_val, sslcert_val, sslkey_val, sslcapath_val, sslservername_val, statement_timeout_val, gssencmode_val, krbsrvname_val, gssdelegation, style)
+        socket.read_timeout_ns = API.timeout_ns(read_timeout_val)
         registry = Dict(API.DEFAULT_TYPE_REGISTRY)
         registry[1700] = API.TypeInfo(API.NumericValue, (val, registry) -> API.parse_numeric(val, numeric_overflow))
         return new{Statement{typeof(style)}, typeof(style)}(ReentrantLock(), socket, host, user, password, dbname, port, app_name, options_val, timeout, sslmode_val, sslrootcert_val, sslcert_val, sslkey_val, sslcapath_val, sslservername_val, gssencmode_val, krbsrvname_val, gssdelegation, statement_timeout_val, pid, skey, Dict{String, Statement{typeof(style)}}(), maxsize, 0, server_params, registry, false, reconnect, debug, style, false, 0, String[], 1, false, true)
@@ -514,23 +523,6 @@ function update_server_parameters!(conn::Connection, buf::Vector{UInt8})
     return
 end
 
-@inline function _set_read_deadline!(socket::API.BufferedConn, deadline_ns::Int64)
-    transport = socket.transport
-    if transport isa Reseau.TCP.Conn
-        Reseau.TCP.set_read_deadline!(transport, deadline_ns)
-    elseif transport isa Reseau.TLS.Conn
-        Reseau.TLS.set_read_deadline!(transport, deadline_ns)
-    else
-        API.set_read_deadline!(transport::API.GSSConn, deadline_ns)
-    end
-    return nothing
-end
-
-@inline function _clear_read_deadline!(socket::API.BufferedConn)
-    _set_read_deadline!(socket, Int64(0))
-    return nothing
-end
-
 const NOTIFICATION_POLL_INTERVAL_NS = Int64(100_000_000)
 
 # A read deadline surfaces directly as DeadlineExceededError on a plain TCP
@@ -584,11 +576,11 @@ function wait_for_notification(conn::Connection; timeout::Union{Real, Nothing}=n
                         # TLS/GSS can diagnose truncated encrypted records.
                         transport = conn.socket.transport
                         tcp = transport isa Reseau.TCP.Conn ? transport : transport.tcp
-                        _set_read_deadline!(conn.socket, deadline_ns)
+                        API.set_read_deadline!(conn.socket, deadline_ns)
                         try
                             eof(tcp)
                         finally
-                            isopen(conn.socket) && _clear_read_deadline!(conn.socket)
+                            isopen(conn.socket) && API.set_read_deadline!(conn.socket, Int64(0))
                         end
                     end
                     continue
@@ -875,6 +867,7 @@ function checkconn(conn::Connection)
         conn.in_transaction && throw(PostgresInterfaceError("postgres connection has been closed or disconnected; reconnect disabled during transaction"))
         conn.reconnect || throw(PostgresInterfaceError("postgres connection has been closed or disconnected; reconnect disabled"))
         socket, conn.pid, conn.skey, server_params = API.connect(conn.host, conn.port, conn.dbname, conn.user, conn.password, conn.debug, conn.application_name, conn.options, conn.connect_timeout, conn.sslmode, conn.sslrootcert, conn.sslcert, conn.sslkey, conn.sslcapath, conn.sslservername, conn.statement_timeout, conn.gssencmode, conn.krbsrvname, conn.gssdelegation, conn.style)
+        socket.read_timeout_ns = conn.socket.read_timeout_ns
         conn.socket = socket
         empty!(conn.statements)
         conn.in_transaction = false
@@ -891,8 +884,8 @@ function checkconn(conn::Connection)
     return
 end
 
-function DBInterface.connect(::Type{Connection}, host::AbstractString, user::AbstractString, passwd::Union{AbstractString, Nothing}; dbname::AbstractString="", port::Integer=5432, debug::Bool=false, reconnect::Bool=false, application_name::Union{AbstractString, Nothing}=nothing, options::Union{AbstractString, Nothing}=nothing, connect_timeout::Union{Integer, Nothing}=nothing, sslmode::Union{AbstractString, Nothing}=nothing, sslrootcert::Union{AbstractString, Nothing}=nothing, sslcert::Union{AbstractString, Nothing}=nothing, sslkey::Union{AbstractString, Nothing}=nothing, sslcapath::Union{AbstractString, Nothing}=nothing, sslservername::Union{AbstractString, Nothing}=nothing, gssencmode::Union{AbstractString, Nothing}=nothing, krbsrvname::Union{AbstractString, Nothing}=nothing, gssdelegation::Bool=false, statement_timeout::Union{Integer, Nothing}=nothing, statement_cache_maxsize::Integer=100, numeric_overflow::Symbol=:warn, style::API.AbstractPostgresStyle=PostgresStyle())
-    Connection(host=host, user=user, password=passwd, dbname=dbname, port=port, debug=debug, reconnect=reconnect, application_name=application_name, options=options, connect_timeout=connect_timeout, sslmode=sslmode, sslrootcert=sslrootcert, sslcert=sslcert, sslkey=sslkey, sslcapath=sslcapath, sslservername=sslservername, gssencmode=gssencmode, krbsrvname=krbsrvname, gssdelegation=gssdelegation, statement_timeout=statement_timeout, statement_cache_maxsize=statement_cache_maxsize, numeric_overflow=numeric_overflow, style=style)
+function DBInterface.connect(::Type{Connection}, host::AbstractString, user::AbstractString, passwd::Union{AbstractString, Nothing}; dbname::AbstractString="", port::Integer=5432, debug::Bool=false, reconnect::Bool=false, application_name::Union{AbstractString, Nothing}=nothing, options::Union{AbstractString, Nothing}=nothing, connect_timeout::Union{Integer, Nothing}=nothing, sslmode::Union{AbstractString, Nothing}=nothing, sslrootcert::Union{AbstractString, Nothing}=nothing, sslcert::Union{AbstractString, Nothing}=nothing, sslkey::Union{AbstractString, Nothing}=nothing, sslcapath::Union{AbstractString, Nothing}=nothing, sslservername::Union{AbstractString, Nothing}=nothing, gssencmode::Union{AbstractString, Nothing}=nothing, krbsrvname::Union{AbstractString, Nothing}=nothing, gssdelegation::Bool=false, statement_timeout::Union{Integer, Nothing}=nothing, read_timeout::Union{Integer, Nothing}=nothing, statement_cache_maxsize::Integer=100, numeric_overflow::Symbol=:warn, style::API.AbstractPostgresStyle=PostgresStyle())
+    Connection(host=host, user=user, password=passwd, dbname=dbname, port=port, debug=debug, reconnect=reconnect, application_name=application_name, options=options, connect_timeout=connect_timeout, sslmode=sslmode, sslrootcert=sslrootcert, sslcert=sslcert, sslkey=sslkey, sslcapath=sslcapath, sslservername=sslservername, gssencmode=gssencmode, krbsrvname=krbsrvname, gssdelegation=gssdelegation, statement_timeout=statement_timeout, read_timeout=read_timeout, statement_cache_maxsize=statement_cache_maxsize, numeric_overflow=numeric_overflow, style=style)
 end
 
 function DBInterface.connect(::Type{Connection}, dsn::String; debug::Union{Bool, Nothing}=nothing, reconnect::Union{Bool, Nothing}=nothing, statement_cache_maxsize::Union{Integer, Nothing}=nothing, numeric_overflow::Union{Symbol, Nothing}=nothing, style::API.AbstractPostgresStyle=PostgresStyle())
@@ -901,7 +894,7 @@ end
 
 function DBInterface.connect(::Type{Connection}, params::ConnectionParams; debug::Union{Bool, Nothing}=nothing, reconnect::Union{Bool, Nothing}=nothing, statement_cache_maxsize::Union{Integer, Nothing}=nothing, numeric_overflow::Union{Symbol, Nothing}=nothing, style::API.AbstractPostgresStyle=PostgresStyle())
     actual_maxsize = isnothing(statement_cache_maxsize) ? params.statement_cache_maxsize : statement_cache_maxsize
-    Connection(host=params.host, user=params.user, password=params.password, dbname=params.dbname, port=params.port, debug=something(debug, params.debug), reconnect=something(reconnect, params.reconnect), application_name=params.application_name, options=params.options, connect_timeout=params.connect_timeout, sslmode=params.sslmode, sslrootcert=params.sslrootcert, sslcert=params.sslcert, sslkey=params.sslkey, sslcapath=params.sslcapath, sslservername=params.sslservername, gssencmode=params.gssencmode, krbsrvname=params.krbsrvname, gssdelegation=params.gssdelegation, statement_timeout=params.statement_timeout, statement_cache_maxsize=actual_maxsize, numeric_overflow=something(numeric_overflow, params.numeric_overflow), style=style)
+    Connection(host=params.host, user=params.user, password=params.password, dbname=params.dbname, port=params.port, debug=something(debug, params.debug), reconnect=something(reconnect, params.reconnect), application_name=params.application_name, options=params.options, connect_timeout=params.connect_timeout, sslmode=params.sslmode, sslrootcert=params.sslrootcert, sslcert=params.sslcert, sslkey=params.sslkey, sslcapath=params.sslcapath, sslservername=params.sslservername, gssencmode=params.gssencmode, krbsrvname=params.krbsrvname, gssdelegation=params.gssdelegation, statement_timeout=params.statement_timeout, read_timeout=params.read_timeout, statement_cache_maxsize=actual_maxsize, numeric_overflow=something(numeric_overflow, params.numeric_overflow), style=style)
 end
 
 function DBInterface.connect(f::Function, ::Type{Connection}, args...; kwargs...)
@@ -971,8 +964,8 @@ end
 
 Base.isopen(pool::ConnectionPool) = !pool.closed[]
 
-function ConnectionPool(::Type{Connection}, host::AbstractString, user::AbstractString, passwd::Union{AbstractString, Nothing}; dbname::AbstractString="", port::Integer=5432, debug::Bool=false, reconnect::Bool=false, application_name::Union{AbstractString, Nothing}=nothing, options::Union{AbstractString, Nothing}=nothing, connect_timeout::Union{Integer, Nothing}=nothing, sslmode::Union{AbstractString, Nothing}=nothing, sslrootcert::Union{AbstractString, Nothing}=nothing, sslcert::Union{AbstractString, Nothing}=nothing, sslkey::Union{AbstractString, Nothing}=nothing, sslcapath::Union{AbstractString, Nothing}=nothing, sslservername::Union{AbstractString, Nothing}=nothing, gssencmode::Union{AbstractString, Nothing}=nothing, krbsrvname::Union{AbstractString, Nothing}=nothing, gssdelegation::Bool=false, statement_timeout::Union{Integer, Nothing}=nothing, statement_cache_maxsize::Integer=100, limit::Integer=10, numeric_overflow::Symbol=:warn, style::API.AbstractPostgresStyle=PostgresStyle())
-    connector = () -> DBInterface.connect(Connection, host, user, passwd; dbname=dbname, port=port, debug=debug, reconnect=reconnect, application_name=application_name, options=options, connect_timeout=connect_timeout, sslmode=sslmode, sslrootcert=sslrootcert, sslcert=sslcert, sslkey=sslkey, sslcapath=sslcapath, sslservername=sslservername, gssencmode=gssencmode, krbsrvname=krbsrvname, gssdelegation=gssdelegation, statement_timeout=statement_timeout, statement_cache_maxsize=statement_cache_maxsize, numeric_overflow=numeric_overflow, style=style)
+function ConnectionPool(::Type{Connection}, host::AbstractString, user::AbstractString, passwd::Union{AbstractString, Nothing}; dbname::AbstractString="", port::Integer=5432, debug::Bool=false, reconnect::Bool=false, application_name::Union{AbstractString, Nothing}=nothing, options::Union{AbstractString, Nothing}=nothing, connect_timeout::Union{Integer, Nothing}=nothing, sslmode::Union{AbstractString, Nothing}=nothing, sslrootcert::Union{AbstractString, Nothing}=nothing, sslcert::Union{AbstractString, Nothing}=nothing, sslkey::Union{AbstractString, Nothing}=nothing, sslcapath::Union{AbstractString, Nothing}=nothing, sslservername::Union{AbstractString, Nothing}=nothing, gssencmode::Union{AbstractString, Nothing}=nothing, krbsrvname::Union{AbstractString, Nothing}=nothing, gssdelegation::Bool=false, statement_timeout::Union{Integer, Nothing}=nothing, read_timeout::Union{Integer, Nothing}=nothing, statement_cache_maxsize::Integer=100, limit::Integer=10, numeric_overflow::Symbol=:warn, style::API.AbstractPostgresStyle=PostgresStyle())
+    connector = () -> DBInterface.connect(Connection, host, user, passwd; dbname=dbname, port=port, debug=debug, reconnect=reconnect, application_name=application_name, options=options, connect_timeout=connect_timeout, sslmode=sslmode, sslrootcert=sslrootcert, sslcert=sslcert, sslkey=sslkey, sslcapath=sslcapath, sslservername=sslservername, gssencmode=gssencmode, krbsrvname=krbsrvname, gssdelegation=gssdelegation, statement_timeout=statement_timeout, read_timeout=read_timeout, statement_cache_maxsize=statement_cache_maxsize, numeric_overflow=numeric_overflow, style=style)
     return ConnectionPool(connector; limit=limit)
 end
 

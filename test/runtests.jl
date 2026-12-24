@@ -543,6 +543,7 @@ include("connect_timeout_fake_server.jl")
 include("execute_script_fake_server.jl")
 include("executemany.jl")
 include("notification_deadlines.jl")
+include("read_timeout_fake_server.jl")
 include("trim_compile_tests.jl")
 
 @testset "Postgres" begin
@@ -590,13 +591,14 @@ include("trim_compile_tests.jl")
         @test semicolon_params.port == 5434
         @test semicolon_params.statement_cache_maxsize == 7
 
-        uri_params = Postgres.parse_dsn("postgresql://postgres:secret@[::1]:5435/postgres?connect_timeout=2&sslmode=require")
+        uri_params = Postgres.parse_dsn("postgresql://postgres:secret@[::1]:5435/postgres?connect_timeout=2&read_timeout=40&sslmode=require")
         @test uri_params.host == "::1"
         @test uri_params.port == 5435
         @test uri_params.user == "postgres"
         @test uri_params.password == "secret"
         @test uri_params.dbname == "postgres"
         @test uri_params.connect_timeout == 2
+        @test uri_params.read_timeout == 40
         @test uri_params.sslmode == "require"
 
         default_db_params = Postgres.parse_dsn("postgresql://bob@localhost")
@@ -1196,6 +1198,7 @@ include("trim_compile_tests.jl")
     test_executemany_protocol()
     test_notification_deadlines()
     test_notification_tls_deadlines()
+    test_read_timeout_fake_server()
 
     require_integration = get(ENV, "POSTGRES_REQUIRE_INTEGRATION", "false") == "true"
     if !docker_available()
@@ -2707,6 +2710,25 @@ include("trim_compile_tests.jl")
                     rows = Tables.rowtable(DBInterface.execute(timeout_conn, "SELECT 1 AS a"))
                     @test rows[1].a == 1
                     DBInterface.close!(timeout_conn)
+                end
+
+                @testset "Read Timeout" begin
+                    dsn = "host=$(cfg.host) port=$(cfg.port) user=$(cfg.user) password=$(cfg.password) dbname=$(cfg.dbname) read_timeout=1"
+                    pool = Postgres.ConnectionPool(dsn; limit=1)
+                    # Rows keep arriving, so the whole reply may take longer than the limit.
+                    slow = Postgres.with_connection(pool) do conn
+                        Tables.rowtable(DBInterface.execute(conn, "SELECT repeat('x', 9000) AS x, pg_sleep(0.3) FROM generate_series(1, 6)"))
+                    end
+                    @test length(slow) == 6
+                    err = try
+                        Postgres.with_connection(conn -> DBInterface.execute(conn, "SELECT pg_sleep(3)"), pool)
+                    catch e
+                        e
+                    end
+                    @test err isa Postgres.Error && err.code == "08006"
+                    # the pool replaces the closed connection
+                    @test Postgres.with_connection(conn -> only(Tables.rowtable(DBInterface.execute(conn, "SELECT 1 AS a"))).a, pool) == 1
+                    DBInterface.close!(pool)
                 end
 
                 @testset "Server Parameters And UTF8 Startup" begin

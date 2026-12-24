@@ -7,8 +7,9 @@ mutable struct BufferedConn <: IO
     pos::Int
     ended::Bool
     scratch::Vector{UInt8}
+    read_timeout_ns::Int64 # longest wait for the server's next bytes; 0 for no limit
 end
-BufferedConn(io::Transport) = BufferedConn(io, UInt8[], 1, false, Vector{UInt8}(undef, 8192))
+BufferedConn(io::Transport) = BufferedConn(io, UInt8[], 1, false, Vector{UInt8}(undef, 8192), 0)
 
 Base.isopen(io::BufferedConn) = isopen(io.transport)
 Base.close(io::BufferedConn) = close(io.transport)
@@ -16,6 +17,34 @@ Base.flush(io::BufferedConn) = flush(io.transport)
 Base.bytesavailable(io::BufferedConn) = length(io.buffer) - io.pos + 1
 Base.eof(io::BufferedConn) = bytesavailable(io) == 0 && (io.ended || eof(io.transport))
 Base.unsafe_write(io::BufferedConn, p::Ptr{UInt8}, n::UInt) = unsafe_write(io.transport, p, n)
+
+function set_read_deadline!(io::BufferedConn, deadline_ns::Int64)
+    transport = io.transport
+    if transport isa Reseau.TCP.Conn
+        Reseau.TCP.set_read_deadline!(transport, deadline_ns)
+    elseif transport isa Reseau.TLS.Conn
+        Reseau.TLS.set_read_deadline!(transport, deadline_ns)
+    else
+        set_read_deadline!(transport::GSSConn, deadline_ns)
+    end
+    return nothing
+end
+
+# One transport read: whatever has arrived, up to `n` bytes, waiting when
+# nothing has. Every protocol read goes through here, so each wait gets the
+# full `read_timeout` and a long reply that keeps arriving is never cut off.
+function read_available!(io::BufferedConn, buf::AbstractVector{UInt8}, n::Int)
+    io.read_timeout_ns == 0 && return readbytes!(io.transport, buf, n; all=false)
+    set_read_deadline!(io, Int64(time_ns()) + io.read_timeout_ns)
+    try
+        return readbytes!(io.transport, buf, n; all=false)
+    catch err
+        is_timeout(err) || rethrow()
+        # A reply that comes later would be taken for the next statement's.
+        abort(io)
+        throw(read_timeout_error())
+    end
+end
 
 # Protocol fields are read a few bytes at a time and the transports read the
 # socket on every call, so take whatever one transport read returns (up to the
@@ -26,7 +55,7 @@ function fill_buffer!(io::BufferedConn)::Bool
         deleteat!(io.buffer, 1:io.pos-1)
         io.pos = 1
     end
-    n = readbytes!(io.transport, io.scratch, length(io.scratch); all=false)
+    n = read_available!(io, io.scratch, length(io.scratch))
     n == 0 && (io.ended = true; return false)
     append!(io.buffer, @view(io.scratch[1:n]))
     return true
@@ -61,7 +90,11 @@ function Base.readbytes!(io::BufferedConn, buf::AbstractVector{UInt8}, nb::Integ
     while total < n
         if bytesavailable(io) == 0
             if n - total >= length(io.scratch) && !io.ended
-                return total + readbytes!(io.transport, @view(buf[total+1:n]), n-total; all)
+                k = read_available!(io, @view(buf[total+1:n]), n - total)
+                k == 0 && (io.ended = true; break)
+                total += k
+                all || break
+                continue
             end
             fill_buffer!(io) || break
         end
@@ -82,6 +115,8 @@ function consume_input!(io::BufferedConn)::Union{Int, Nothing}
         deleteat!(io.buffer, 1:io.pos-1)
         io.pos = 1
     end
+    # This read never waits, but the last one's deadline would still fail it.
+    io.read_timeout_ns == 0 || set_read_deadline!(io, Int64(0))
     transport = io.transport
     n = if transport isa Reseau.TCP.Conn
         Reseau.TCP.tryread!(transport, io.scratch)

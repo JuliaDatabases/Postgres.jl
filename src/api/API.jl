@@ -19,7 +19,9 @@ can be compared against `"FATAL"`, `"ERROR"`, ... regardless of the server's
 and optional context such as `detail`, `hint`, `position`, `schema`, `table`,
 `column`, and `constraint`. A small number of protocol-level failures detected
 client-side (unsupported authentication methods, protocol desync) also use
-this type, with an empty `code`; other client-side failures throw
+this type, with an empty `code`. A server that stays silent for longer than
+the connection's `read_timeout` is reported as `"FATAL"` with code `"08006"`
+(connection failure). Other client-side failures throw
 `Postgres.PostgresInterfaceError`.
 """
 struct Error <: Exception
@@ -706,12 +708,18 @@ function hostport_address(host::AbstractString, port::Integer)
     return occursin(':', h) ? string("[", h, "]:", Int(port)) : string(h, ":", Int(port))
 end
 
+# A timeout option in nanoseconds: 0 (none) when it is unset, zero or negative,
+# as libpq reads `connect_timeout`.
+function timeout_ns(seconds::Union{Int, Nothing})
+    (seconds === nothing || seconds <= 0) && return Int64(0)
+    return min(Int64(seconds), Int64(9_000_000_000)) * 1_000_000_000
+end
+
 # The deadline of one connection attempt, as an absolute `time_ns()` instant:
-# `connect_timeout` seconds from now, or 0 (none) when it is unset, zero or
-# negative, as in libpq.
+# `connect_timeout` seconds from now, or 0 for none.
 function connect_deadline(connect_timeout::Union{Int, Nothing})
-    (connect_timeout === nothing || connect_timeout <= 0) && return Int64(0)
-    return Int64(time_ns()) + min(Int64(connect_timeout), Int64(9_000_000_000)) * 1_000_000_000
+    limit = timeout_ns(connect_timeout)
+    return limit == 0 ? Int64(0) : Int64(time_ns()) + limit
 end
 
 # A dial, read or write cut off by the attempt's deadline. The dial reports it
@@ -725,6 +733,12 @@ function is_timeout(err)
 end
 
 timeout_error(address::String) = Error("timeout expired while connecting to $address")
+
+# The code is SQLSTATE's connection_failure, so callers can tell a lost
+# connection from a rejected statement without reading the message.
+read_timeout_error() = Error("FATAL", "08006", "timeout expired while waiting for the server's reply",
+                             nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing,
+                             nothing, nothing, nothing, nothing, nothing, nothing)
 
 # Dials within the attempt's `deadline` (0 for none) and leaves it on the socket
 # as the read and write deadline, so the GSS or TLS negotiation, startup and
