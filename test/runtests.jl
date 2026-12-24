@@ -1837,6 +1837,23 @@ include("trim_compile_tests.jl")
                     @test_throws Postgres.PostgresInterfaceError Postgres.commit(conn)
                     @test_throws Postgres.PostgresInterfaceError Postgres.rollback(conn)
 
+                    # `mode` sets the isolation level and access of the whole transaction.
+                    settings() = only(Tables.rowtable(DBInterface.execute(conn,
+                        "SELECT current_setting('transaction_isolation') AS isolation, current_setting('transaction_read_only') AS read_only")))
+                    snapshot = "ISOLATION LEVEL REPEATABLE READ READ ONLY"
+                    @test DBInterface.transaction(settings, conn; mode=snapshot) ==
+                        (isolation = "repeatable read", read_only = "on")
+                    @test Postgres.transaction(_ -> settings(), conn; mode="READ ONLY") ==
+                        (isolation = "read committed", read_only = "on")
+                    @test settings() == (isolation = "read committed", read_only = "off")
+                    Postgres.transaction(conn) do _
+                        @test_throws ArgumentError Postgres.start_transaction(conn; mode=snapshot)
+                        @test settings().read_only == "off"
+                    end
+                    @test_throws Postgres.API.Error Postgres.start_transaction(conn; mode="NO SUCH MODE")
+                    @test !Postgres.in_transaction(conn)
+                    @test settings().read_only == "off"
+
                     # A COMMIT that fails server-side (deferred constraint) must
                     # surface the server's error with its SQLSTATE — a retry
                     # loop keys on that — and must not leave the transaction

@@ -253,6 +253,14 @@ end
 
 Nested transactions use savepoints.
 
+`mode` is SQL that follows `BEGIN`. This one reads the database as of one moment:
+
+```julia
+DBInterface.transaction(conn; mode="ISOLATION LEVEL REPEATABLE READ READ ONLY") do
+    DBInterface.execute(conn, "SELECT count(*) FROM tx_demo")
+end
+```
+
 ## Streaming Results
 
 For larger result sets, `Postgres.cursor` fetches rows in batches.

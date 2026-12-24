@@ -1162,17 +1162,24 @@ function new_transaction_savepoint!()
 end
 
 """
-    Postgres.start_transaction(conn)
+    Postgres.start_transaction(conn; mode="")
 
 Begin a transaction (`BEGIN`). If a transaction is already open, create a
 savepoint instead, so transactions nest. Pair with [`commit`](@ref
 Postgres.commit) or [`rollback`](@ref Postgres.rollback); prefer
 [`transaction`](@ref Postgres.transaction) or
 [`@transaction`](@ref Postgres.@transaction) for automatic handling.
+
+`mode` is SQL that follows `BEGIN`, such as
+`"ISOLATION LEVEL REPEATABLE READ READ ONLY"`. PostgreSQL sets these when a
+transaction begins, so a `mode` inside an open transaction throws an
+`ArgumentError`.
 """
-function start_transaction(conn::Connection)
+function start_transaction(conn::Connection; mode::AbstractString="")
     @lock conn.lock begin
         checkconn(conn)
+        isempty(mode) || !(conn.in_transaction || conn.server_in_transaction) ||
+            throw(ArgumentError("a transaction is already open; its mode was set when it began"))
         if !conn.in_transaction
             if conn.server_in_transaction
                 # a transaction opened with raw SQL (execute(conn, "BEGIN"))
@@ -1184,7 +1191,7 @@ function start_transaction(conn::Connection)
                 push!(conn.transaction_savepoints, savepoint)
                 conn.owns_base_transaction = false
             else
-                execute_simple(conn, "BEGIN"; expected_tag="BEGIN")
+                execute_simple(conn, isempty(mode) ? "BEGIN" : string("BEGIN ", mode); expected_tag="BEGIN")
                 conn.owns_base_transaction = true
             end
             conn.in_transaction = true
@@ -1328,10 +1335,12 @@ function rollback_for_failed_transaction!(conn::Connection)
 end
 
 """
-    Postgres.transaction(f, conn)
+    Postgres.transaction(f, conn; mode="")
 
 Run `f(conn)` inside a transaction: committed if `f` returns normally, rolled
-back if it throws. Nested calls use savepoints. Returns `f`'s result.
+back if it throws. Nested calls use savepoints. Returns `f`'s result. `mode`
+sets the transaction's isolation level or access, as for
+[`start_transaction`](@ref Postgres.start_transaction).
 
 A transaction already opened with raw SQL (`execute(conn, "BEGIN")`) is
 treated as the enclosing level: the block nests inside it with a savepoint
@@ -1342,8 +1351,8 @@ of their transaction.
         DBInterface.execute(conn, "INSERT INTO t VALUES (1)")
     end
 """
-function transaction(f::F, conn::Connection) where {F}
-    start_transaction(conn)
+function transaction(f::F, conn::Connection; mode::AbstractString="") where {F}
+    start_transaction(conn; mode)
     try
         result = f(conn)
         commit(conn)
@@ -1354,8 +1363,8 @@ function transaction(f::F, conn::Connection) where {F}
     end
 end
 
-function DBInterface.transaction(f::F, conn::Connection) where {F}
-    start_transaction(conn)
+function DBInterface.transaction(f::F, conn::Connection; mode::AbstractString="") where {F}
+    start_transaction(conn; mode)
     try
         result = f()
         commit(conn)
