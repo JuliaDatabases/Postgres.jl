@@ -197,16 +197,21 @@ function test_execute_fake_server()
         end
     end
 
-    @testset "a parameter mismatch does not hide cancellation at Bind" begin
+    @testset "cancellation at Bind preserves the error and asynchronous messages" begin
+        style = RecordingStyle()
         with_fake_server(serve_idle(sock -> begin
             read_unnamed_segment(sock)
-            send(sock, vcat(pgmsg('1', UInt8[]), pgmsg('t', be16(0)), pgmsg('n', UInt8[]),
-                            error_response("ERROR", "57014", "cancelled"), pgmsg('Z', [UInt8('I')])))
+            send(sock, vcat(described, error_response("ERROR", "57014", "cancelled"),
+                            param_status("application_name", "restored"),
+                            notification_msg(77, "chan", "after error"), pgmsg('Z', [UInt8('I')])))
             drain(sock)
         end)) do port, accepted
-            conn = execute_connection(port)
+            conn = fake_connection(port, style)
+            # The extra parameter must not hide a different server error.
             err = connect_err(() -> DBInterface.execute(conn, "DO", (1,); prepare=true))
             @test err isa Postgres.API.Error && err.code == "57014"
+            @test Postgres.get_server_parameter(conn, "application_name") == "restored"
+            @test only(style.notifications).payload == "after error"
             @test isopen(conn)
             close(conn)
         end

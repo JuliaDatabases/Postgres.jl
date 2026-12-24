@@ -438,18 +438,12 @@ end
 # stream was abandoned mid-way stays usable. Must be called at a message
 # boundary. If the connection fails while draining, close it: the stream
 # position is unknowable and the socket must never be reused.
-function drain_to_ready!(socket, debug, server_parameters=nothing)
+function drain_to_ready!(socket, debug)
     try
         while true
             mt, len = readheader(socket, debug)
-            if mt == UInt8('Z')
-                read_ready_status(socket, len)
-                break
-            elseif mt == UInt8('S') && server_parameters !== nothing
-                parameterStatus!(server_parameters, len, socket)
-            else
-                skipbytes!(socket, len)
-            end
+            skipbytes!(socket, len)
+            mt == UInt8('Z') && break
         end
     catch
         close(socket)
@@ -480,11 +474,13 @@ function read_expected(style::AbstractPostgresStyle, socket, debug, expected::Ch
     try
         while true
             mt, len = readheader(socket, debug)
-            if any(c -> mt == UInt8(c), expected)
+            if server_error === nothing && any(c -> mt == UInt8(c), expected)
                 return mt, len
             elseif mt == UInt8('E')
-                server_error = errorResponse(len, socket, debug)
-                drain_to_ready!(socket, debug, server_parameters)
+                err = errorResponse(len, socket, debug)
+                server_error === nothing && (server_error = err)
+            elseif server_error !== nothing && mt == UInt8('Z')
+                read_ready_status(socket, len)
                 break
             elseif mt == UInt8('S')
                 server_parameters === nothing ? skipbytes!(socket, len) :
@@ -499,6 +495,7 @@ function read_expected(style::AbstractPostgresStyle, socket, debug, expected::Ch
         # A callback or message decoder can itself throw a Postgres.Error.
         # Only a server error drained to ReadyForQuery allows reuse.
         close(socket)
+        server_error === nothing || throw(server_error)
         rethrow()
     end
     throw(server_error)
