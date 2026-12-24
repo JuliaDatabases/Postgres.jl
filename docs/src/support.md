@@ -62,9 +62,9 @@ tested automatically.
 
 Connection-form `DBInterface.execute(conn, sql, params)` is safe through a
 transaction-mode PgBouncer endpoint. Postgres.jl sends each unnamed extended
-query as one dependent protocol segment. Explicit named prepared statements
-require PgBouncer prepared-statement tracking, such as
-`max_prepared_statements > 0`.
+query as one dependent protocol segment. Named prepared statements, from
+`DBInterface.prepare` or `DBInterface.execute(...; prepare=true)`, require
+PgBouncer prepared-statement tracking, such as `max_prepared_statements > 0`.
 
 A transaction pooler does not preserve session state between logical clients.
 Do not use connection-level `statement_timeout`, `set_statement_timeout!`,

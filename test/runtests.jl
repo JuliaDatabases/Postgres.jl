@@ -1287,11 +1287,11 @@ include("trim_compile_tests.jl")
                 @testset "Protocol Resync On Error Paths" begin
                     connp = DBInterface.connect(Postgres.Connection, cfg.host, cfg.user, cfg.password; dbname=cfg.dbname, port=cfg.port)
 
-                    # a Describe error (e.g. the statement was discarded server-side)
-                    # surfaces the real server error, not an assert, and leaves the
-                    # stream at ReadyForQuery so the connection stays usable
+                    # an error from prepare surfaces the real server error, not an
+                    # assert, and leaves the stream at ReadyForQuery so the
+                    # connection stays usable
                     err = try
-                        Postgres.API.describeprepared(connp.style, connp.socket, "no_such_stmt_xyz", false)
+                        DBInterface.prepare(connp, "SELECT * FROM no_such_table_xyz")
                         nothing
                     catch e
                         e
@@ -1837,6 +1837,25 @@ include("trim_compile_tests.jl")
                     @test_throws Postgres.PostgresInterfaceError Postgres.commit(conn)
                     @test_throws Postgres.PostgresInterfaceError Postgres.rollback(conn)
 
+                    # `mode` sets the isolation level and access of the whole transaction.
+                    settings() = only(Tables.rowtable(DBInterface.execute(conn,
+                        "SELECT current_setting('transaction_isolation') AS isolation, current_setting('transaction_read_only') AS read_only")))
+                    snapshot = "ISOLATION LEVEL REPEATABLE READ READ ONLY"
+                    @test DBInterface.transaction(settings, conn; mode=snapshot) ==
+                        (isolation = "repeatable read", read_only = "on")
+                    @test Postgres.transaction(_ -> settings(), conn; mode="READ ONLY") ==
+                        (isolation = "read committed", read_only = "on")
+                    @test settings() == (isolation = "read committed", read_only = "off")
+                    Postgres.transaction(conn) do _
+                        @test_throws ArgumentError Postgres.start_transaction(conn; mode=snapshot)
+                        @test settings().read_only == "off"
+                    end
+                    @test_throws Postgres.API.Error Postgres.start_transaction(conn; mode="NO SUCH MODE")
+                    @test_throws ArgumentError Postgres.start_transaction(conn; mode="READ ONLY; SELECT 1")
+                    @test !Postgres.in_transaction(conn)
+                    @test !conn.server_in_transaction
+                    @test settings().read_only == "off"
+
                     # A COMMIT that fails server-side (deferred constraint) must
                     # surface the server's error with its SQLSTATE — a retry
                     # loop keys on that — and must not leave the transaction
@@ -1929,6 +1948,7 @@ include("trim_compile_tests.jl")
                     DBInterface.execute(conn, "DROP TABLE IF EXISTS rawtx_test")
                     DBInterface.execute(conn, "CREATE TABLE rawtx_test (id int)")
                     DBInterface.execute(conn, "BEGIN")
+                    @test_throws ArgumentError Postgres.start_transaction(conn; mode=snapshot)
                     DBInterface.execute(conn, "INSERT INTO rawtx_test VALUES (1)")
                     Postgres.transaction(conn) do tx
                         DBInterface.execute(tx, "INSERT INTO rawtx_test VALUES (2)")
@@ -2392,6 +2412,110 @@ include("trim_compile_tests.jl")
                         @test prepared_count == 0
                     end
                     DBInterface.close!(bulk_conn)
+                end
+
+                @testset "Execute As A Cached Statement" begin
+                    cached_conn = DBInterface.connect(Postgres.Connection,
+                        cfg.host, cfg.user, cfg.password; dbname=cfg.dbname,
+                        port=cfg.port, statement_cache_maxsize=2)
+                    # the statements the server holds for this session
+                    server_statements() = sort!([row.statement for row in
+                        DBInterface.execute(cached_conn, "SELECT statement FROM pg_prepared_statements")])
+                    run_cached(sql, params=nothing, T=Any) =
+                        DBInterface.execute(cached_conn, sql, params, T; prepare=true)
+
+                    add = raw"SELECT $1::int + 1 AS n"
+                    @test only(run_cached(add, (1,))).n == 2
+                    @test server_statements() == [add]
+                    @test only(run_cached(add, (2,))).n == 3
+                    @test only(run_cached(add, (n for n in 3:3))).n == 4
+                    @test all(ismissing, cached_conn.statements[add].params)
+                    @test run_cached(add, (3,), Vector{@NamedTuple{n::Int32}}) == [(n = Int32(4),)]
+                    @test run_cached(add, (nothing,), @NamedTuple{n::Union{Int32, Nothing}}) == (n = nothing,)
+                    # DBInterface.prepare hands out the same server statement
+                    held = DBInterface.prepare(cached_conn, add)
+                    @test only(DBInterface.execute(held, (4,))).n == 5
+                    @test server_statements() == [add]
+
+                    # A first run that fails keeps the statement, and the
+                    # connection stays usable.
+                    divide = raw"SELECT 10 / $1::int AS n"
+                    @test_throws Postgres.API.Error run_cached(divide, (0,))
+                    @test_throws Postgres.API.Error run_cached(divide, ("x",))
+                    @test only(run_cached(divide, (5,))).n == 2
+                    @test server_statements() == sort([add, divide])
+
+                    # The cache keeps its size: the least recently used
+                    # statement leaves the server too.
+                    pair = raw"SELECT $1::text AS a, $2::text AS b"
+                    mismatch = [try
+                        run_cached(pair, ("only one",))
+                        nothing
+                    catch err
+                        err
+                    end for _ in 1:2]
+                    @test all(err -> err isa Postgres.PostgresInterfaceError, mismatch)
+                    @test mismatch[1].msg == mismatch[2].msg
+                    @test Tables.rowtable(run_cached(pair, ("x", nothing)))[1].a == "x"
+                    @test server_statements() == sort([divide, pair])
+
+                    # A failed first Bind aborts a raw transaction. After rollback
+                    # the statement still exists, and the cached count is exact.
+                    extra = raw"SELECT $1::int AS n"
+                    DBInterface.execute(cached_conn, "BEGIN")
+                    first_err = connect_err(() -> run_cached(extra, (1, 2, 3)))
+                    @test first_err isa Postgres.PostgresInterfaceError
+                    @test cached_conn.server_in_transaction
+                    aborted = connect_err(() -> DBInterface.execute(cached_conn, "SELECT 1"))
+                    @test aborted isa Postgres.API.Error && aborted.code == "25P02"
+                    DBInterface.execute(cached_conn, "ROLLBACK")
+                    later_err = connect_err(() -> run_cached(extra, (1, 2, 3)))
+                    @test later_err isa Postgres.PostgresInterfaceError && later_err.msg == first_err.msg
+                    @test only(run_cached(extra, (42,))).n == 42
+                    @test server_statements() == sort([pair, extra])
+
+                    # A statement that does not parse is not kept.
+                    @test_throws Postgres.API.Error run_cached("SELECT * FROM no_such_table_xyz")
+                    @test only(run_cached(add, (6,))).n == 7
+
+                    # Statements outlive the transaction that prepared them.
+                    Postgres.transaction(cached_conn) do _
+                        @test only(run_cached("SELECT 11 AS n")).n == 11
+                    end
+                    @test_throws Postgres.API.Error Postgres.transaction(cached_conn) do _
+                        run_cached(divide, (0,))
+                    end
+                    @test only(run_cached(divide, (2,))).n == 5
+                    @test only(run_cached("SELECT 11 AS n")).n == 11
+                    @test length(server_statements()) == 2
+
+                    # DDL that changes the result columns fails the next run
+                    # once; the run after that prepares the SQL again.
+                    DBInterface.execute(cached_conn, "CREATE TEMP TABLE cached_shape (a int)")
+                    DBInterface.execute(cached_conn, "INSERT INTO cached_shape VALUES (1)")
+                    shape = "SELECT * FROM cached_shape"
+                    @test Tables.rowtable(run_cached(shape)) == [(a = 1,)]
+                    DBInterface.execute(cached_conn, "ALTER TABLE cached_shape ADD COLUMN b int DEFAULT 2")
+                    err = try
+                        run_cached(shape)
+                        nothing
+                    catch err
+                        err
+                    end
+                    @test err isa Postgres.API.Error && err.code == "0A000"
+                    @test Tables.rowtable(run_cached(shape)) == [(a = 1, b = 2)]
+
+                    # A missing server statement must not poison later uses.
+                    DBInterface.execute(cached_conn, "DEALLOCATE ALL")
+                    lost = connect_err(() -> run_cached(shape))
+                    @test lost isa Postgres.API.Error && lost.code == "26000"
+                    @test Tables.rowtable(run_cached(shape)) == [(a = 1, b = 2)]
+
+                    # Without a cache there is nothing to keep.
+                    Postgres.set_statement_cache_maxsize!(cached_conn, 0)
+                    @test only(run_cached(add, (1,))).n == 2
+                    @test isempty(server_statements())
+                    DBInterface.close!(cached_conn)
                 end
 
                 @testset "Do-Block Helpers" begin

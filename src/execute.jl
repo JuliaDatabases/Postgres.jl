@@ -132,20 +132,16 @@ end
 # columns can differ from the last prepare after DDL or a search_path change.
 function reprepare!(stmt::Statement)
     conn = stmt.conn
-    stmt.name = API.prepare(conn.style, conn.socket, stmt.sql, conn.debug, conn.server_parameters)
-    _, stmt.names, stmt.typeIds = API.describeprepared(conn.style, conn.socket, stmt.name, conn.debug,
-                                                       conn.server_parameters)
+    stmt.name, _, stmt.names, stmt.typeIds = prepare_new(conn, stmt.sql, nothing, conn.debug, false)
     stmt.nfields = length(stmt.names)
     stmt.generation = conn.generation
     return
 end
 
-# PostgreSQL rejects every later execution of a prepared statement whose result
-# columns changed since it was prepared (SQLSTATE 0A000, "cached plan must not
-# change result type"). Close that server statement so the next use prepares
-# the SQL again.
+# A changed result type (0A000) or a missing server statement (26000)
+# invalidates this name. Prepare again on the next call, never replay this one.
 function discard_rejected_statement!(stmt::Statement, err::API.Error)
-    err.code == "0A000" || return
+    err.code in ("0A000", "26000") || return
     conn = stmt.conn
     cached = get(conn.statements, stmt.sql, nothing)
     if cached !== nothing && cached.name == stmt.name
@@ -153,6 +149,7 @@ function discard_rejected_statement!(stmt::Statement, err::API.Error)
         cached.closed = true
     end
     stmt.generation = -1 # checkstmt prepares again
+    err.code == "26000" && return
     try
         isopen(conn.socket) && API.close_statement(conn.style, conn.socket, stmt.name, conn.debug,
                                                    conn.server_parameters)
@@ -169,38 +166,49 @@ function statement_handle(stmt::Statement)
         stmt.nparams, params, false, true, stmt.generation, stmt.last_used)
 end
 
+# The statement `name` that the server has just prepared on this connection.
+function new_statement(conn::Connection, name::String, sql::String, nparams::Int,
+                       names::Vector{Symbol}, typeIds::Vector{Int}, cached::Bool)
+    params = Union{String, Missing}[missing for _ = 1:nparams]
+    return Statement{_style_type(conn)}(
+        conn, name, sql, length(names), names, typeIds,
+        nparams, params, false, cached, conn.generation, next_statement_clock!(conn))
+end
+
+# A prepare-only request always needs a name, even for an uncached handle.
+# For immediate execution only cached statements need a name.
+function prepare_new(conn::Connection, sql::String, params, debug::Bool, caching::Bool)
+    name = caching || params === nothing ? API.new_statement_name() : ""
+    old = caching && length(conn.statements) >= conn.statement_cache_maxsize ? lru_statement(conn) : nothing
+    API.send_prepare(conn.style, conn.socket, name, sql, params, debug, conn.server_parameters,
+                     old === nothing ? nothing : old.name)
+    # CloseComplete is independent of the following Parse. If Parse fails,
+    # the old name is already gone, but a failed Close leaves it cached.
+    if old !== nothing
+        delete!(conn.statements, old.sql)
+        old.closed = true
+    end
+    nparams, names, typeIds = API.readprepared(conn.style, conn.socket, name, debug,
+                                               conn.server_parameters; sync=params === nothing)
+    return name, nparams, names, typeIds
+end
+
 function DBInterface.prepare(conn::Connection, sql::AbstractString; debug::Bool=false)
     sql_str = String(sql)
-    actual_debug = debug || conn.debug
     @lock conn.lock begin
         checkconn(conn)
         # check if we've already prepared this sql before
-        if haskey(conn.statements, sql_str)
-            cached = conn.statements[sql_str]
+        cached = get(conn.statements, sql_str, nothing)
+        if cached !== nothing
             touch_statement!(conn, cached)
             return statement_handle(cached)
         end
-        if conn.statement_cache_maxsize == 0
-            name = API.prepare(conn.style, conn.socket, sql_str, actual_debug, conn.server_parameters)
-            nparams, names, types = API.describeprepared(
-                conn.style, conn.socket, name, actual_debug, conn.server_parameters)
-            params = Union{String, Missing}[missing for _ = 1:nparams]
-            last_used = next_statement_clock!(conn)
-            return Statement{_style_type(conn)}(conn, name, sql_str, length(names), names, types, nparams, params, false, false, conn.generation, last_used)
-        end
-        # evict if at max size
-        while length(conn.statements) >= conn.statement_cache_maxsize
-            evict_lru_statement!(conn)
-        end
-        # new statement to prepare
-        name = API.prepare(conn.style, conn.socket, sql_str, actual_debug, conn.server_parameters)
-        nparams, names, types = API.describeprepared(
-            conn.style, conn.socket, name, actual_debug, conn.server_parameters)
-        params = Union{String, Missing}[missing for _ = 1:nparams]
-        last_used = next_statement_clock!(conn)
-        cached = Statement{_style_type(conn)}(conn, name, sql_str, length(names), names, types, nparams, params, false, true, conn.generation, last_used)
-        conn.statements[sql_str] = cached
-        return statement_handle(cached)
+        caching = conn.statement_cache_maxsize > 0
+        name, nparams, names, typeIds = prepare_new(conn, sql_str, nothing, debug || conn.debug, caching)
+        stmt = new_statement(conn, name, sql_str, nparams, names, typeIds, caching)
+        caching || return stmt
+        conn.statements[sql_str] = stmt
+        return statement_handle(stmt)
     end
 end
 
@@ -575,6 +583,57 @@ function Base.iterate(cursor::Cursor, state=nothing)
     return row, nothing
 end
 
+# Bind `params` to a prepared statement and send it. The caller holds the
+# connection's lock. None of this depends on the result type, so it is kept out
+# of `DBInterface.execute`, which is compiled once for every result type.
+@noinline function exec_prepared!(stmt::Statement, params, debug::Bool)
+    # check that connection/statement are ok
+    checkstmt(stmt)
+    conn = stmt.conn
+    return try
+        bind_params!(stmt.params, params, stmt.sql)
+        API.exec(conn.style, conn.socket, stmt.name, stmt.params,
+                 stmt.names, stmt.typeIds, conn.type_registry,
+                 debug, 0, conn.server_parameters)
+    catch err
+        err isa API.Error && discard_rejected_statement!(stmt, err)
+        rethrow()
+    finally
+        # Bound strings can contain credentials or personal data. The
+        # vector must be cleared even if local parameter validation or
+        # the server Bind fails.
+        fill!(stmt.params, missing)
+    end
+end
+
+# The caller holds the connection lock. On a hit bind directly into the
+# statement's parameter buffer. A miss uses the same segment as unnamed SQL.
+@noinline function exec_sql!(conn::Connection, sql::String, params, debug::Bool, prepare::Bool)
+    caching = prepare && conn.statement_cache_maxsize > 0
+    if caching
+        cached = get(conn.statements, sql, nothing)
+        cached === nothing || return exec_prepared!(cached, params, debug)
+    end
+    values = build_unchecked_params(params)
+    name, nparams, names, typeIds = prepare_new(conn, sql, values, debug, caching)
+    # The server keeps a statement it has parsed, even when binding or running
+    # it then fails.
+    stmt = caching ? new_statement(conn, name, sql, nparams, names, typeIds, true) : nothing
+    stmt === nothing || (conn.statements[sql] = stmt)
+    return try
+        API.read_bind_result(conn.style, conn.socket, names, typeIds, conn.type_registry, debug,
+                             conn.server_parameters)
+    catch err
+        # A count mismatch is a Bind protocol violation. Preserve other errors,
+        # including cancellation and session termination, even if counts differ.
+        if stmt !== nothing && err isa API.Error
+            err.code == "08P01" && nparams != length(values) && param_mismatch(sql, nparams, length(values))
+            discard_rejected_statement!(stmt, err)
+        end
+        rethrow()
+    end
+end
+
 function DBInterface.execute(stmt::Statement, params=nothing, ::Type{T}=Any; debug::Bool=false) where {T}
     style = stmt.conn.style
     actual_debug = debug || stmt.conn.debug
@@ -583,22 +642,7 @@ function DBInterface.execute(stmt::Statement, params=nothing, ::Type{T}=Any; deb
     result = nothing
     try
         @lock stmt.conn.lock begin
-            # check that connection/statement are ok
-            checkstmt(stmt)
-            e = try
-                bind_params!(stmt.params, params, stmt.sql)
-                API.exec(style, stmt.conn.socket, stmt.name, stmt.params,
-                             stmt.names, stmt.typeIds, stmt.conn.type_registry,
-                             actual_debug, 0, stmt.conn.server_parameters)
-            catch err
-                err isa API.Error && discard_rejected_statement!(stmt, err)
-                rethrow()
-            finally
-                # Bound strings can contain credentials or personal data. The
-                # vector must be cleared even if local parameter validation or
-                # the server Bind fails.
-                fill!(stmt.params, missing)
-            end
+            e = exec_prepared!(stmt, params, actual_debug)
             # in a finally: a failed statement still drained to ReadyForQuery
             # and its status is authoritative.
             try
@@ -615,7 +659,24 @@ function DBInterface.execute(stmt::Statement, params=nothing, ::Type{T}=Any; deb
     end
 end
 
-function DBInterface.execute(conn::Connection, sql::AbstractString, params=nothing, ::Type{T}=Any; debug::Bool=false) where {T}
+"""
+    DBInterface.execute(conn::Postgres.Connection, sql, params=nothing, T=Any; prepare=false)
+
+Run `sql` once with `params`, in one round trip to the server.
+
+With `prepare=true`, run it as one of the connection's cached prepared
+statements. A cache miss prepares and executes the statement in the same
+round trip. On a hit the server reuses the prepared statement. Behind a
+transaction-mode pooler this needs the pooler to track
+prepared statements, as `DBInterface.prepare` does. When the connection has no
+statement cache (`statement_cache_maxsize=0`), it has no effect.
+
+On a miss the server checks the parameter count, so a mismatch aborts an
+open transaction. On a hit the driver checks the count locally. Execution
+is never retried automatically.
+"""
+function DBInterface.execute(conn::Connection, sql::AbstractString, params=nothing, ::Type{T}=Any;
+                             debug::Bool=false, prepare::Bool=false) where {T}
     sql_str = String(sql)
     style = conn.style
     actual_debug = debug || conn.debug
@@ -625,10 +686,7 @@ function DBInterface.execute(conn::Connection, sql::AbstractString, params=nothi
     try
         @lock conn.lock begin
             checkconn(conn)
-            params_vec = build_unchecked_params(params)
-            e = API.exec_unnamed(style, conn.socket, sql_str, params_vec,
-                                 conn.type_registry, actual_debug, 0,
-                                 conn.server_parameters)
+            e = exec_sql!(conn, sql_str, params, actual_debug, prepare)
             # in a finally, as in the statement-execute method above
             try
                 result = T === Any ? makeresult(e) : StructUtils.arraylike(T) ? StructUtils.make(T, e, style) : only(StructUtils.make(Vector{T}, e, style))
