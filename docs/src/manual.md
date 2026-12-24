@@ -444,6 +444,39 @@ measurement = DBInterface.execute(conn,
 `boolean` and `bit(1)` map to `Bool`. Read wider `bit(n)` values as `::text`;
 decoding them as `Bool` raises `Postgres.PostgresInterfaceError`.
 
+## Scoped Pools And Queries
+
+For services that prefer passing a database pool through task-local scope rather than
+threading a connection object through every function signature, `Postgres.with_db_pool`
+binds a bounded [`Postgres.DBPool`](@ref) to the current task scope using `ScopedValues`:
+
+```julia
+using Postgres
+
+const Item = @NamedTuple{id::String, name::String, size::Union{Int,Nothing}}
+
+Postgres.with_db_pool("127.0.0.1", "postgres", "postgres", "postgres";
+                      limit = 10, statement_timeout_ms = 30_000, lock_timeout_ms = 5_000) do
+    Postgres.execute("CREATE TABLE IF NOT EXISTS items (id TEXT PRIMARY KEY, name TEXT NOT NULL, size INT)")
+    Postgres.execute("INSERT INTO items VALUES (\$1, \$2, \$3)", ("a", "Alpha", 3))
+    item = Postgres.query(Item, "SELECT id, name, size FROM items WHERE id = \$1", ("a",))
+
+    Postgres.transaction() do
+        Postgres.savepoint("optional_step") do
+            Postgres.execute("INSERT INTO items VALUES (\$1, \$2, \$3)", ("b", "Bravo", nothing))
+        end
+    end
+end
+```
+
+Key helpers:
+- `Postgres.with_db_pool` / `Postgres.with_db_connection` / `Postgres.current_pool` / `Postgres.current_connection`
+- `Postgres.query`, `Postgres.queryall`, `Postgres.execute` with safe pre-execution retries and trim-safe parameter encoding
+- `Postgres.transaction()`, `Postgres.in_transaction()`, `Postgres.savepoint`, `Postgres.read_snapshot`
+- `Postgres.spawn_read` / `Postgres.spawn_queryall` for bounded overlapping reads
+- `Postgres.with_query_counter` / `Postgres.query_count`, `Postgres.pool_stats`, `Postgres.drain!`, `Postgres.invalidate_schema!`
+- `Postgres.sqlstate`, `Postgres.constraint_name`, `Postgres.error_brief`
+
 ### Values Without A Julia Representation
 
 A few PostgreSQL values have no faithful Julia equivalent and raise
