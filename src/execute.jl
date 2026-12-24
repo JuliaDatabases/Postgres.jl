@@ -262,14 +262,17 @@ function close_cursor!(cursor::Cursor, commit::Bool)
     closed_cleanly = false
     try
         @lock cursor.conn.lock begin
-            if !cursor.portal_closed && isopen(cursor.conn.socket)
+            # A portal belongs to one session. Even if Close times out, a later
+            # close or iteration must never address it on a reconnected socket.
+            cursor.portal_closed && return
+            cursor.portal_closed = true
+            cursor.done = true
+            empty!(cursor.buffer)
+            if isopen(cursor.conn.socket)
                 API.writemessages(cursor.conn.socket, cursor.conn.debug, ('C', UInt8('P'), cursor.portal), ('S',))
                 API.waitfor(cursor.conn.style, cursor.conn.socket, cursor.conn.debug, '3', 'Z';
                             server_parameters=cursor.conn.server_parameters)
-                cursor.portal_closed = true
             end
-            cursor.done = true
-            empty!(cursor.buffer)
             owned_statement === nothing || DBInterface.close!(owned_statement)
         end
         closed_cleanly = true

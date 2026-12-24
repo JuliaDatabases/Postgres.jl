@@ -51,6 +51,10 @@ function bulk_script(groups; fault=:none, tag="INSERT 0 1", backpressure=false, 
                 elseif row == 2 && fault == :close
                     close(sock)
                     return
+                elseif row == 2 && fault == :read_timeout
+                    # Leave the writer blocked on the next Bind when the read expires.
+                    wait(stall)
+                    return
                 elseif row == 3 && fault == :missing_complete
                     continue
                 elseif row == 2 && fault == :unexpected_bind
@@ -196,12 +200,12 @@ function test_executemany_protocol()
         end
         for fault in (:error, :bind_error, :fatal_then_close, :close, :writer_close,
                       :missing_complete, :unexpected_bind, :bad_complete,
-                      :unexpected_type, :bad_ready, :idle_ready, :callback)
+                      :unexpected_type, :bad_ready, :idle_ready, :callback, :read_timeout)
             @testset "$fault" begin
                 groups = Int[]
-                stall = fault in (:unexpected_type, :callback) ? Base.Event() : nothing
+                stall = fault in (:unexpected_type, :callback, :read_timeout) ? Base.Event() : nothing
                 with_fake_server(bulk_script(groups; fault, stall)) do port, accepted
-                    conn = fake_connection(port, Postgres.PostgresStyle())
+                    conn = fake_connection(port, Postgres.PostgresStyle(); read_timeout=fault == :read_timeout ? 1 : nothing)
                     stmt = DBInterface.prepare(conn, raw"INSERT INTO fake VALUES ($1, $2)")
                     values = fault == :writer_close ? ["small", repeat("x", 8 << 20), "last"] :
                              stall === nothing ? fill("x", 3) : ["small", "small", repeat("x", 32 << 20)]
@@ -222,6 +226,8 @@ function test_executemany_protocol()
                         if fault in (:error, :bind_error, :fatal_then_close)
                             @test err isa Postgres.API.Error
                             @test err.code == (fault == :error ? "23505" : fault == :bind_error ? "22P02" : "57P01")
+                        elseif fault == :read_timeout
+                            @test err isa Postgres.Error && err.code == "08006"
                         elseif fault == :callback
                             @test err isa ErrorException
                             @test occursin("bulk logger failed", sprint(showerror, err))
