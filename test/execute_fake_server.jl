@@ -161,6 +161,54 @@ function test_execute_fake_server()
         end
     end
 
+    # Every segment is one round trip: the client waits for its replies.
+    @testset "execute with prepare=true prepares and runs in one round trip" begin
+        segments = Vector{Char}[]
+        statements = String[]
+        # read one segment, up to its Sync, and note the statement it names
+        function read_segment(sock)
+            types = Char[]
+            while isempty(types) || last(types) != 'S'
+                type, body = read_message(sock)
+                push!(types, type)
+                strings = split(String(copy(body)), '\0')
+                type == 'P' && push!(statements, strings[1])
+                type == 'B' && push!(statements, strings[2])
+            end
+            push!(segments, types)
+            return
+        end
+        bound = vcat(pgmsg('2', UInt8[]), pgmsg('C', Vector{UInt8}("DO\0")), pgmsg('Z', [UInt8('I')]))
+        with_fake_server(serve_idle(sock -> begin
+            read_segment(sock)
+            send(sock, no_data_replies("DO"))
+            read_segment(sock)
+            send(sock, bound)
+            # a Bind that fails leaves the statement prepared
+            read_segment(sock)
+            send(sock, vcat(pgmsg('1', UInt8[]), pgmsg('t', UInt8[0x00, 0x00]), pgmsg('n', UInt8[]),
+                            error_response("ERROR", "22P02", "invalid input syntax"), pgmsg('Z', [UInt8('I')])))
+            read_segment(sock)
+            send(sock, bound)
+            drain(sock)
+        end)) do port, accepted
+            conn = execute_connection(port)
+            run(sql) = Postgres.command_tag(DBInterface.execute(conn, sql; prepare=true))
+            @test run("DO 1") == "DO"
+            @test run("DO 1") == "DO"
+            err = connect_err(() -> run("DO 2"))
+            @test err isa Postgres.API.Error
+            @test err.code == "22P02"
+            @test isopen(conn)
+            @test run("DO 2") == "DO"
+            close(conn)
+        end
+        @test segments == [['P', 'D', 'B', 'E', 'S'], ['B', 'E', 'S'], ['P', 'D', 'B', 'E', 'S'], ['B', 'E', 'S']]
+        first_name, second_name = statements[1], statements[4]
+        @test statements == [first_name, first_name, first_name, second_name, second_name, second_name]
+        @test !isempty(first_name) && !isempty(second_name) && first_name != second_name
+    end
+
     @testset "result rows outlive the bytes of later rows" begin
         cols = [("t", 25), ("n", 23), ("j", 114), ("a", 1009), ("b", 17), ("u", 2950), ("ts", 1114)]
         row(i) = (repeat("α", 61 - i) * string(i), string(i), "{\"k\":\"" * repeat("β", i) * "\"}",
@@ -219,11 +267,10 @@ end
                         notice_and_notify("before NoData"), pgmsg('n', UInt8[]),
                         notice_and_notify("before BindComplete"), pgmsg('2', UInt8[]),
                         pgmsg('C', Vector{UInt8}("DO\0")), pgmsg('Z', [UInt8('I')])))
-        [first(read_message(sock)) for _ in 1:2] == ['P', 'S'] || error("fake server: expected Parse/Sync")
-        send(sock, vcat(notice_and_notify("before prepare ParseComplete"), pgmsg('1', UInt8[]), pgmsg('Z', [UInt8('I')])))
-        [first(read_message(sock)) for _ in 1:2] == ['D', 'S'] || error("fake server: expected Describe/Sync")
-        send(sock, vcat(pgmsg('t', UInt8[0x00, 0x00]), pgmsg('n', UInt8[]),
-                        notice_and_notify("before describe ReadyForQuery"), pgmsg('Z', [UInt8('I')])))
+        [first(read_message(sock)) for _ in 1:3] == ['P', 'D', 'S'] || error("fake server: expected Parse/Describe/Sync")
+        send(sock, vcat(notice_and_notify("before prepare ParseComplete"), pgmsg('1', UInt8[]),
+                        pgmsg('t', UInt8[0x00, 0x00]), pgmsg('n', UInt8[]),
+                        notice_and_notify("before prepare ReadyForQuery"), pgmsg('Z', [UInt8('I')])))
         [first(read_message(sock)) for _ in 1:3] == ['B', 'E', 'S'] || error("fake server: expected Bind/Execute/Sync")
         send(sock, vcat(notice_and_notify("before statement BindComplete"), pgmsg('2', UInt8[]),
                         pgmsg('C', Vector{UInt8}("DO\0")), pgmsg('Z', [UInt8('I')])))
@@ -242,7 +289,7 @@ end
         close(conn)
     end
     tags = ["before ParseComplete", "before ParameterDescription", "before NoData", "before BindComplete",
-            "before prepare ParseComplete", "before describe ReadyForQuery", "before statement BindComplete",
+            "before prepare ParseComplete", "before prepare ReadyForQuery", "before statement BindComplete",
             "before CloseComplete"]
     @test [n.payload for n in style.notifications] == tags
     @test [n["M"] for n in style.notices] == tags

@@ -389,7 +389,7 @@ const MAX_MESSAGE_LEN = Int32(1) << 30
 const MAX_PREAUTH_MESSAGE_LEN = Int32(1) << 20
 
 # A bogus length means the stream is desynchronized, so the socket must be
-# closed before throwing — callers such as describeprepared treat a surviving
+# closed before throwing — callers such as readprepared treat a surviving
 # `Error` as "the stream is clean, at ReadyForQuery" and would otherwise keep
 # using a connection whose position is unknowable.
 @noinline function _bad_message_length(socket, len)
@@ -961,32 +961,32 @@ function align_session_formats!(socket, server_params::Dict{String, String}, deb
     return
 end
 
+new_statement_name() = randstring(Random.RandomDevice(), 36)
+
+# Prepare `sql` as a named server statement and read its description, in one
+# round trip.
 function prepare(style::AbstractPostgresStyle, socket, sql::String, debug::Bool,
-                 server_parameters::Union{Nothing, Dict{String, String}}=nothing;
-                 name::Union{Nothing, String}=nothing)
-    stmtname = name === nothing ? randstring(Random.RandomDevice(), 36) : String(name)
-    writemessages(socket, debug, ('P', stmtname, sql, Int16(0)), ('S',))
-    waitfor(style, socket, debug, '1', 'Z'; server_parameters=server_parameters)
-    return stmtname
+                 server_parameters::Union{Nothing, Dict{String, String}}=nothing)
+    name = new_statement_name()
+    writemessages(socket, debug, ('P', name, sql, Int16(0)), ('D', UInt8('S'), name), ('S',))
+    nparams, cols, types = readprepared(style, socket, debug, server_parameters)
+    waitfor(style, socket, debug, 'Z'; server_parameters=server_parameters)
+    return name, nparams, cols, types
 end
 
 _symbol(ptr, len) = ccall(:jl_symbol_n, Ref{Symbol}, (Ptr{UInt8}, Int), ptr, len)
 
-function describeprepared(style::AbstractPostgresStyle, socket, name::String, debug::Bool,
-                          server_parameters::Union{Nothing, Dict{String, String}}=nothing)
-    writemessages(socket, debug, ('D', UInt8('S'), name), ('S',))
-    nparams, cols, types = readprepareddescription(style, socket, debug, server_parameters)
-    waitfor(style, socket, debug, 'Z'; server_parameters=server_parameters)
-    return nparams, cols, types
-end
-
-function readprepareddescription(style::AbstractPostgresStyle, socket, debug::Bool,
-                                 server_parameters::Union{Nothing, Dict{String, String}}=nothing)
+# The replies to Parse and to Describe of the same statement: its parameter
+# count and its result columns' names and type OIDs.
+function readprepared(style::AbstractPostgresStyle, socket, debug::Bool,
+                      server_parameters::Union{Nothing, Dict{String, String}}=nothing)
     nparams = 0
     ncols = 0
     cols = Symbol[]
     types = Int[]
     try
+        mt, len = read_expected(style, socket, debug, '1'; server_parameters=server_parameters)
+        skipbytes!(socket, len)
         mt, len = read_expected(style, socket, debug, 't'; server_parameters=server_parameters)
         len >= 2 || close_and_throw(socket, Error("truncated ParameterDescription message from server"))
         nparams = Int(ntoh(read(socket, UInt16)))
@@ -1342,30 +1342,32 @@ function exec_batch(style::AbstractPostgresStyle, socket::BufferedConn,
     end
 end
 
-# Execute an unnamed statement as one extended-query segment. There is one
-# Sync, after Parse/Describe/Bind/Execute. A transaction-mode pooler therefore
-# cannot return the backend between dependent protocol messages and replace the
-# unnamed statement with another client's statement.
-function exec_unnamed(style::S, socket::BufferedConn, sql::String,
-                      params::Vector{Union{String, Missing}},
-                      type_registry::Dict{Int, TypeInfo}, debug::Bool,
-                      rowlimit::Int=0,
-                      server_parameters::Dict{String, String}=Dict{String, String}()) where {S <: AbstractPostgresStyle}
+# Prepare `sql` as the server statement `name` (`""` is the unnamed statement)
+# and run it, in one round trip. There is one Sync, after Parse/Describe/Bind/
+# Execute. A transaction-mode pooler therefore cannot return the backend between
+# dependent protocol messages and replace the unnamed statement with another
+# client's statement. Returns the statement's description, as `prepare` does;
+# `read_new_result` reads what follows.
+function exec_new(style::AbstractPostgresStyle, socket::BufferedConn, name::String, sql::String,
+                  params::Vector{Union{String, Missing}}, debug::Bool, rowlimit::Int,
+                  server_parameters::Dict{String, String})
     npformats = Int16(0)
     nparams = bind_param_count(length(params))
     writemessages(socket, debug,
-        ('P', "", sql, Int16(0)),
-        ('D', UInt8('S'), ""),
-        ('B', "", "", npformats, nparams, Params(params), Int16(0)),
+        ('P', name, sql, Int16(0)),
+        ('D', UInt8('S'), name),
+        ('B', "", name, npformats, nparams, Params(params), Int16(0)),
         ('E', "", Int32(rowlimit)),
         ('S',))
-    names, typeIds = try
-        mt, len = read_expected(style, socket, debug, '1'; server_parameters=server_parameters)
-        skipbytes!(socket, len)
-        _, names, typeIds = readprepareddescription(style, socket, debug, server_parameters)
+    return readprepared(style, socket, debug, server_parameters)
+end
+
+function read_new_result(style::S, socket::BufferedConn, names::Vector{Symbol}, typeIds::Vector{Int},
+                         type_registry::Dict{Int, TypeInfo}, debug::Bool,
+                         server_parameters::Dict{String, String}) where {S <: AbstractPostgresStyle}
+    try
         mt, len = read_expected(style, socket, debug, '2'; server_parameters=server_parameters)
         skipbytes!(socket, len)
-        names, typeIds
     catch err
         # an Error leaves the stream at ReadyForQuery (or already closed the
         # socket); anything else, such as EOF before the server flushed these

@@ -192,6 +192,15 @@ rows = Tables.rowtable(DBInterface.execute(stmt, ("prepared",)))
 DBInterface.close!(stmt)
 ```
 
+When a program repeats the same SQL, `prepare=true` runs it as one of these cached
+statements without a handle to keep. The first run on a connection prepares the
+statement and runs it in one round trip to the server. Later runs only bind
+parameters to it.
+
+```julia
+row = only(DBInterface.execute(conn, raw"SELECT $1::int + 1 AS n", (41,); prepare=true))
+```
+
 Bulk inserts can use `DBInterface.executemany`.
 
 ```julia
