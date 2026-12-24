@@ -23,13 +23,19 @@ within that one deadline. An attempt that runs out of time throws
 reconnects and to `cancel_query!`. It does not bound query execution; use
 `statement_timeout` for that on a direct or session-pooled connection.
 
-`statement_timeout` is enforced by the server, so it cannot help when the
-server or the network is gone. `read_timeout` covers that case: it bounds each
-wait for the server's next bytes while a statement needs them. When it runs
-out, the connection is closed and `Postgres.Error` with code `08006`
-(connection failure) is thrown. The server may still have run the statement.
-A reply that keeps arriving is never cut off, however long it takes. Sending
-is not bounded, and `wait_for_notification` has its own `timeout`.
+The server enforces `statement_timeout`, so a network outage can leave the
+client waiting for a reply. Set `read_timeout` in whole seconds to bound each
+wait for more reply data. The default, zero and negative values allow unlimited
+waits. Each chunk of data starts a fresh budget for the next read. With TLS or
+GSSAPI, a complete encrypted record must arrive before the driver can read its
+contents. Sending is unbounded and `wait_for_notification` has its own `timeout`.
+
+If a read times out, the driver closes the connection and raises
+`Postgres.Error` with code `08006` (connection failure). A server error already
+received takes precedence. The server may have committed a write even if the
+reply never arrived. Check its outcome before retrying. With `reconnect=true`,
+the next operation can open a new session. The driver never replays the failed
+statement.
 
 Keep a manual transaction or streaming cursor on the task that created it.
 Do not run unrelated operations on that connection until the scope ends. Use

@@ -15,7 +15,7 @@ Base.isopen(io::BufferedConn) = isopen(io.transport)
 Base.close(io::BufferedConn) = close(io.transport)
 Base.flush(io::BufferedConn) = flush(io.transport)
 Base.bytesavailable(io::BufferedConn) = length(io.buffer) - io.pos + 1
-Base.eof(io::BufferedConn) = bytesavailable(io) == 0 && (io.ended || eof(io.transport))
+Base.eof(io::BufferedConn) = bytesavailable(io) == 0 && (!isopen(io) || !fill_buffer!(io))
 Base.unsafe_write(io::BufferedConn, p::Ptr{UInt8}, n::UInt) = unsafe_write(io.transport, p, n)
 
 function set_read_deadline!(io::BufferedConn, deadline_ns::Int64)
@@ -30,19 +30,19 @@ function set_read_deadline!(io::BufferedConn, deadline_ns::Int64)
     return nothing
 end
 
-# One transport read: whatever has arrived, up to `n` bytes, waiting when
-# nothing has. Every protocol read goes through here, so each wait gets the
-# full `read_timeout` and a long reply that keeps arriving is never cut off.
-function read_available!(io::BufferedConn, buf::AbstractVector{UInt8}, n::Int)
-    io.read_timeout_ns == 0 && return readbytes!(io.transport, buf, n; all=false)
+# Without a timeout the transport can fill large reads in one call. Otherwise
+# return after each chunk so the next wait gets a fresh deadline. TLS and GSS
+# deliver plaintext only after receiving a complete encrypted record.
+function read_available!(io::BufferedConn, buf::AbstractVector{UInt8}, n::Int; allow_full_read::Bool=false)
+    io.read_timeout_ns == 0 && return readbytes!(io.transport, buf, n; all=allow_full_read)
     set_read_deadline!(io, Int64(time_ns()) + io.read_timeout_ns)
     try
         return readbytes!(io.transport, buf, n; all=false)
     catch err
-        is_timeout(err) || rethrow()
+        is_deadline_error(err) || rethrow()
         # A reply that comes later would be taken for the next statement's.
         abort(io)
-        throw(read_timeout_error())
+        throw(READ_TIMEOUT_ERROR)
     end
 end
 
@@ -90,7 +90,7 @@ function Base.readbytes!(io::BufferedConn, buf::AbstractVector{UInt8}, nb::Integ
     while total < n
         if bytesavailable(io) == 0
             if n - total >= length(io.scratch) && !io.ended
-                k = read_available!(io, @view(buf[total+1:n]), n - total)
+                k = read_available!(io, @view(buf[total+1:n]), n - total; allow_full_read=all)
                 k == 0 && (io.ended = true; break)
                 total += k
                 all || break

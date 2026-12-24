@@ -70,12 +70,12 @@ Supported keyword arguments. All are also available as DSN/URI options except
   connection through authentication and session setup, as one deadline
 - `statement_timeout` (milliseconds): the server cancels a statement that runs
   longer
-- `read_timeout` (seconds): the longest wait for the server's next bytes while
-  a statement needs them. When it runs out, the connection is closed and
-  `Postgres.Error` is thrown, because the server or the network may be gone
-  without a word. It bounds each wait, not the whole reply. A statement that is
-  still computing sends nothing, so set `read_timeout` above
-  `statement_timeout`. Defaults to no limit.
+- `read_timeout` (whole seconds) limits each wait for more reply data.
+  Unset or nonpositive values disable the limit. On expiry the driver closes
+  the connection and throws `Postgres.Error` with code `08006`. The server
+  may already have executed the statement. A long query can be silent until
+  it finishes, so allow time for any server timeout to reach the client
+  (for example, `statement_timeout=30000, read_timeout=40`).
 - `sslmode` (`"disable"`, `"prefer"` (default), `"require"`, `"verify-full"`),
   `sslrootcert`, `sslcert`, `sslkey`, `sslcapath`, and `sslservername`.
   Only `verify-full` verifies the server's certificate; `require` encrypts
@@ -525,15 +525,6 @@ end
 
 const NOTIFICATION_POLL_INTERVAL_NS = Int64(100_000_000)
 
-# A read deadline surfaces directly as DeadlineExceededError on a plain TCP
-# connection, but the TLS layer wraps transport failures, so over TLS the same
-# expiry arrives as a TLSError carrying it as the cause.
-function _is_read_deadline_error(err)
-    err isa Reseau.IOPoll.DeadlineExceededError && return true
-    err isa Reseau.TLS.TLSError && return err.cause isa Reseau.IOPoll.DeadlineExceededError
-    return false
-end
-
 """
     Postgres.wait_for_notification(conn; timeout=nothing) -> Union{Notification, Nothing}
 
@@ -599,7 +590,7 @@ function wait_for_notification(conn::Connection; timeout::Union{Real, Nothing}=n
                     nothing
                 end
             catch err
-                _is_read_deadline_error(err) && continue
+                API.is_deadline_error(err) && continue
                 API.abort(conn.socket)
                 rethrow()
             end

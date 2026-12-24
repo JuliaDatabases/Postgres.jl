@@ -722,12 +722,16 @@ function connect_deadline(connect_timeout::Union{Int, Nothing})
     return limit == 0 ? Int64(0) : Int64(time_ns()) + limit
 end
 
-# A dial, read or write cut off by the attempt's deadline. The dial reports it
-# inside an OpError, and TLS reports it as the cause of a TLSError.
-function is_timeout(err)
+# TLS wraps the transport's deadline error.
+function is_deadline_error(err)
     err isa Reseau.IOPoll.DeadlineExceededError && return true
+    return err isa Reseau.TLS.TLSError && err.cause isa Reseau.IOPoll.DeadlineExceededError
+end
+
+# A connection attempt also has a dial deadline, possibly inside an OpError.
+function is_timeout(err)
+    is_deadline_error(err) && return true
     err isa Reseau.HostResolvers.DialTimeoutError && return true
-    err isa Reseau.TLS.TLSError && return err.cause isa Reseau.IOPoll.DeadlineExceededError
     err isa Reseau.HostResolvers.OpError || return false
     return err.err isa Reseau.HostResolvers.DialTimeoutError || err.err isa Reseau.IOPoll.DeadlineExceededError
 end
@@ -736,9 +740,9 @@ timeout_error(address::String) = Error("timeout expired while connecting to $add
 
 # The code is SQLSTATE's connection_failure, so callers can tell a lost
 # connection from a rejected statement without reading the message.
-read_timeout_error() = Error("FATAL", "08006", "timeout expired while waiting for the server's reply",
-                             nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing,
-                             nothing, nothing, nothing, nothing, nothing, nothing)
+const READ_TIMEOUT_ERROR = Error("FATAL", "08006", "timeout expired while waiting for the server's reply",
+                                 nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing,
+                                 nothing, nothing, nothing, nothing, nothing, nothing)
 
 # Dials within the attempt's `deadline` (0 for none) and leaves it on the socket
 # as the read and write deadline, so the GSS or TLS negotiation, startup and
@@ -1331,8 +1335,8 @@ end
 function exec_batch(style::AbstractPostgresStyle, socket::BufferedConn,
                     messages::Vector{UInt8}, count::Int,
                     server_parameters::Dict{String, String}, debug::Bool)
-    # Each side records its error before aborting the connection, so the first
-    # entry is the cause; a later one only reports that abort.
+    # Normally the first failure triggers the abort and the second reports it.
+    # A read timeout aborts inside the reader, before it can record the error.
     failures = Channel{Any}(2)
     writer = errormonitor(Threads.@spawn try
         write(socket, messages)
@@ -1393,6 +1397,7 @@ function exec_batch(style::AbstractPostgresStyle, socket::BufferedConn,
         end
         wait(writer)
         server_error === nothing || throw(server_error)
+        err === READ_TIMEOUT_ERROR && rethrow()
         cause = take!(failures)
         cause === err ? rethrow() : throw(cause)
     end
