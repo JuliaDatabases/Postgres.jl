@@ -1,10 +1,10 @@
-# Unnamed execute against a scripted server: the connection failing before the
+# Execute against a scripted server: the connection failing before the
 # replies to Parse/Describe/Bind arrive. A live server does not flush those
 # replies until Execute finishes, so a connection lost during a long statement
 # fails here. Reuses the fake-server helpers from gssapi.jl and
 # isvalid_fake_server.jl.
 
-# read the client's Parse/Describe/Bind/Execute/Sync segment
+# Read a Parse/Describe/Bind/Execute/Sync segment, named or unnamed.
 function read_unnamed_segment(sock)
     types = Char[first(read_message(sock)) for _ in 1:5]
     types == ['P', 'D', 'B', 'E', 'S'] || error("fake server: unexpected segment $types")
@@ -30,7 +30,7 @@ execute_connection(port; reconnect=false) = Postgres.Connection(host="127.0.0.1"
                                                                sslmode="disable", gssencmode="disable", reconnect=reconnect)
 
 function test_execute_fake_server()
-@testset "unnamed execute against a scripted server" begin
+@testset "execute against a scripted server" begin
     @testset "protocol reads take buffered input" begin
         big = fill(0x2a, 20_000) # larger than the read-ahead buffer
         with_fake_server((sock, n) -> begin
@@ -61,20 +61,21 @@ function test_execute_fake_server()
         end
     end
     # the replies the server gets out before the connection is lost
+    described = vcat(pgmsg('1', UInt8[]), pgmsg('t', UInt8[0x00, 0x00]), pgmsg('n', UInt8[]))
     partial_replies = (
         "before ParseComplete" => UInt8[],
         "before ParameterDescription" => pgmsg('1', UInt8[]),
-        "before BindComplete" => vcat(pgmsg('1', UInt8[]), pgmsg('t', UInt8[0x00, 0x00]), pgmsg('n', UInt8[])),
+        "before BindComplete" => described,
     )
-    for (label, sent) in partial_replies
-        @testset "connection lost $label" begin
+    for (label, sent) in partial_replies, prepare in (false, true)
+        @testset "connection lost $label, prepare=$prepare" begin
             with_fake_server(serve_idle(sock -> begin
                 read_unnamed_segment(sock)
                 isempty(sent) || send(sock, sent)
                 close(sock)
             end)) do port, accepted
                 conn = execute_connection(port)
-                err = connect_err(() -> DBInterface.execute(conn, "SELECT pg_sleep(\$1)", [60]))
+                err = connect_err(() -> DBInterface.execute(conn, "SELECT pg_sleep(\$1)", [60]; prepare))
                 @test err isa EOFError
                 # the stream position is unknown: the socket must not be reused
                 @test !isopen(conn)
@@ -85,27 +86,33 @@ function test_execute_fake_server()
         end
     end
 
-    @testset "connection lost before ParseComplete reconnects on next use" begin
-        handler = function (sock, n)
-            serve_idle(sock -> begin
-                read_unnamed_segment(sock)
-                if n == 1
-                    close(sock)
-                else
-                    send(sock, no_data_replies("DO"))
-                    drain(sock)
-                end
-            end)(sock, n)
-        end
-        with_fake_server(handler) do port, accepted
-            conn = execute_connection(port; reconnect=true)
-            @test connect_err(() -> DBInterface.execute(conn, "DO \$\$ BEGIN PERFORM pg_sleep(60); END \$\$")) isa EOFError
-            @test !isopen(conn)
-            result = @test_logs (:warn, r"reconnected") DBInterface.execute(conn, "DO \$\$ BEGIN END \$\$")
-            @test Postgres.command_tag(result) == "DO"
-            @test accepted[] == 2
-            @test isopen(conn)
-            close(conn)
+    for prepare in (false, true)
+        @testset "lost execution is not replayed, prepare=$prepare" begin
+            handler = function (sock, n)
+                serve_idle(sock -> begin
+                    read_unnamed_segment(sock)
+                    if n == 1
+                        # Lose the named statement after the client cached it.
+                        prepare && send(sock, described)
+                        close(sock)
+                    else
+                        send(sock, no_data_replies("DO"))
+                        drain(sock)
+                    end
+                end)(sock, n)
+            end
+            with_fake_server(handler) do port, accepted
+                conn = execute_connection(port; reconnect=true)
+                sql = raw"DO $$ BEGIN END $$"
+                @test connect_err(() -> DBInterface.execute(conn, sql; prepare)) isa EOFError
+                @test !isopen(conn)
+                @test accepted[] == 1
+                result = @test_logs (:warn, r"reconnected") DBInterface.execute(conn, sql; prepare)
+                @test Postgres.command_tag(result) == "DO"
+                @test accepted[] == 2
+                @test isopen(conn)
+                close(conn)
+            end
         end
     end
 
@@ -161,10 +168,70 @@ function test_execute_fake_server()
         end
     end
 
+    @testset "failed Describe releases the parsed statement" begin
+        for explicit in (false, true)
+            with_fake_server(serve_idle(sock -> begin
+                _, body = read_message(sock)
+                name = first(split(String(body), '\0'))
+                for _ in 1:(explicit ? 2 : 4)
+                    read_message(sock)
+                end
+                send(sock, vcat(pgmsg('1', UInt8[]), error_response("ERROR", "57014", "cancelled"),
+                                pgmsg('Z', [UInt8('I')])))
+                read_message(sock) == ('C', vcat(UInt8('S'), Vector{UInt8}(name), 0x00)) ||
+                    error("fake server: expected Close of the parsed statement")
+                first(read_message(sock)) == 'S' || error("fake server: expected Sync")
+                send(sock, vcat(pgmsg('3', UInt8[]), pgmsg('Z', [UInt8('I')])))
+                read_unnamed_segment(sock)
+                send(sock, no_data_replies("DO"))
+                drain(sock)
+            end)) do port, accepted
+                conn = execute_connection(port)
+                err = connect_err(() -> explicit ? DBInterface.prepare(conn, "SELECT 1") :
+                                  DBInterface.execute(conn, "SELECT 1"; prepare=true))
+                @test err isa Postgres.API.Error && err.code == "57014"
+                @test isempty(Postgres.get_cached_statements(conn))
+                @test Postgres.command_tag(DBInterface.execute(conn, "DO")) == "DO"
+                close(conn)
+            end
+        end
+    end
+
+    @testset "a parameter mismatch does not hide cancellation at Bind" begin
+        with_fake_server(serve_idle(sock -> begin
+            read_unnamed_segment(sock)
+            send(sock, vcat(pgmsg('1', UInt8[]), pgmsg('t', be16(0)), pgmsg('n', UInt8[]),
+                            error_response("ERROR", "57014", "cancelled"), pgmsg('Z', [UInt8('I')])))
+            drain(sock)
+        end)) do port, accepted
+            conn = execute_connection(port)
+            err = connect_err(() -> DBInterface.execute(conn, "DO", (1,); prepare=true))
+            @test err isa Postgres.API.Error && err.code == "57014"
+            @test isopen(conn)
+            close(conn)
+        end
+    end
+
+    @testset "malformed notification during prepare closes the stream" begin
+        with_fake_server(serve_idle(sock -> begin
+            for _ in 1:3
+                read_message(sock)
+            end
+            send(sock, pgmsg('A', UInt8[1]))
+            drain(sock)
+        end)) do port, accepted
+            conn = execute_connection(port)
+            @test_throws Postgres.API.Error DBInterface.prepare(conn, "SELECT 1")
+            @test !isopen(conn)
+            close(conn)
+        end
+    end
+
     # Every segment is one round trip: the client waits for its replies.
     @testset "execute with prepare=true prepares and runs in one round trip" begin
         segments = Vector{Char}[]
         statements = String[]
+        closed = String[]
         # read one segment, up to its Sync, and note the statement it names
         function read_segment(sock)
             types = Char[]
@@ -173,7 +240,10 @@ function test_execute_fake_server()
                 push!(types, type)
                 strings = split(String(copy(body)), '\0')
                 type == 'P' && push!(statements, strings[1])
+                type == 'D' && strings[1] != "S" * last(statements) &&
+                    error("fake server: unexpected Describe target")
                 type == 'B' && push!(statements, strings[2])
+                type == 'C' && push!(closed, strings[1][2:end])
             end
             push!(segments, types)
             return
@@ -190,9 +260,21 @@ function test_execute_fake_server()
                             error_response("ERROR", "22P02", "invalid input syntax"), pgmsg('Z', [UInt8('I')])))
             read_segment(sock)
             send(sock, bound)
+            # An unsuccessful Close leaves the first statement in the cache.
+            read_segment(sock)
+            send(sock, vcat(error_response("ERROR", "57014", "cancelled"), pgmsg('Z', [UInt8('I')])))
+            read_segment(sock)
+            send(sock, bound)
+            # Close and prepare in one trip, including when Parse fails.
+            read_segment(sock)
+            send(sock, vcat(pgmsg('3', UInt8[]), no_data_replies("DO")))
+            read_segment(sock)
+            send(sock, vcat(pgmsg('3', UInt8[]), error_response("ERROR", "42601", "syntax error"),
+                            pgmsg('Z', [UInt8('I')])))
             drain(sock)
         end)) do port, accepted
             conn = execute_connection(port)
+            Postgres.set_statement_cache_maxsize!(conn, 2)
             run(sql) = Postgres.command_tag(DBInterface.execute(conn, sql; prepare=true))
             @test run("DO 1") == "DO"
             @test run("DO 1") == "DO"
@@ -201,11 +283,19 @@ function test_execute_fake_server()
             @test err.code == "22P02"
             @test isopen(conn)
             @test run("DO 2") == "DO"
+            @test_throws Postgres.API.Error run("DO 3")
+            @test run("DO 1") == "DO"
+            @test run("DO 3") == "DO"
+            @test_throws Postgres.API.Error run("DO 4")
+            @test only(keys(Postgres.get_cached_statements(conn))) == "DO 3"
             close(conn)
         end
-        @test segments == [['P', 'D', 'B', 'E', 'S'], ['B', 'E', 'S'], ['P', 'D', 'B', 'E', 'S'], ['B', 'E', 'S']]
+        fresh, hit, replace = collect("PDBES"), collect("BES"), collect("CPDBES")
+        @test segments == [fresh, hit, fresh, hit, replace, hit, replace, replace]
         first_name, second_name = statements[1], statements[4]
-        @test statements == [first_name, first_name, first_name, second_name, second_name, second_name]
+        @test statements[1:6] == [first_name, first_name, first_name, second_name, second_name, second_name]
+        @test statements[9] == first_name
+        @test closed == [first_name, second_name, first_name]
         @test !isempty(first_name) && !isempty(second_name) && first_name != second_name
     end
 

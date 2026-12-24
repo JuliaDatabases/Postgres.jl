@@ -347,11 +347,18 @@ function _write_messages_to_buffer(buf, debug, msgs::Tuple)
     return nothing
 end
 
-function writemessages(socket, debug::Bool, msgs::Vararg{Tuple, N}) where {N}
+function writemessages(socket, debug::Bool, msgs::Vararg{Tuple, N}; close_name=nothing) where {N}
     buf = IOBuffer()
+    close_name === nothing || _write_message_to_buffer(buf, debug, ('C', UInt8('S'), close_name))
     _write_messages_to_buffer(buf, debug, msgs)
-    write(socket, take!(buf))
-    flush(socket)
+    try
+        write(socket, take!(buf))
+        flush(socket)
+    catch
+        # A partial segment cannot be resumed or safely retried.
+        close(socket)
+        rethrow()
+    end
     return
 end
 
@@ -431,12 +438,18 @@ end
 # stream was abandoned mid-way stays usable. Must be called at a message
 # boundary. If the connection fails while draining, close it: the stream
 # position is unknowable and the socket must never be reused.
-function drain_to_ready!(socket, debug)
+function drain_to_ready!(socket, debug, server_parameters=nothing)
     try
         while true
             mt, len = readheader(socket, debug)
-            skipbytes!(socket, len)
-            mt == UInt8('Z') && break
+            if mt == UInt8('Z')
+                read_ready_status(socket, len)
+                break
+            elseif mt == UInt8('S') && server_parameters !== nothing
+                parameterStatus!(server_parameters, len, socket)
+            else
+                skipbytes!(socket, len)
+            end
         end
     catch
         close(socket)
@@ -463,23 +476,32 @@ end
 # connection and throw.
 function read_expected(style::AbstractPostgresStyle, socket, debug, expected::Char...;
                        server_parameters::Union{Nothing, Dict{String, String}}=nothing)
-    while true
-        mt, len = readheader(socket, debug)
-        if any(c -> mt == UInt8(c), expected)
-            return mt, len
-        elseif mt == UInt8('E')
-            err = errorResponse(len, socket, debug)
-            drain_to_ready!(socket, debug)
-            throw(err)
-        elseif mt == UInt8('S')
-            server_parameters === nothing ? skipbytes!(socket, len) :
-                parameterStatus!(server_parameters, len, socket)
-        elseif mt == UInt8('N') || mt == UInt8('A')
-            dispatch_async!(style, socket, mt, len)
-        else
-            close_and_throw(socket, Error("unexpected message type '$(Char(mt))' from server; connection protocol state is corrupted"))
+    server_error = nothing
+    try
+        while true
+            mt, len = readheader(socket, debug)
+            if any(c -> mt == UInt8(c), expected)
+                return mt, len
+            elseif mt == UInt8('E')
+                server_error = errorResponse(len, socket, debug)
+                drain_to_ready!(socket, debug, server_parameters)
+                break
+            elseif mt == UInt8('S')
+                server_parameters === nothing ? skipbytes!(socket, len) :
+                    parameterStatus!(server_parameters, len, socket)
+            elseif mt == UInt8('N') || mt == UInt8('A')
+                dispatch_async!(style, socket, mt, len)
+            else
+                throw(Error("unexpected message type '$(Char(mt))' from server; connection protocol state is corrupted"))
+            end
         end
+    catch
+        # A callback or message decoder can itself throw a Postgres.Error.
+        # Only a server error drained to ReadyForQuery allows reuse.
+        close(socket)
+        rethrow()
     end
+    throw(server_error)
 end
 
 function expect_auth_message(socket, debug, mt, len)
@@ -963,74 +985,100 @@ end
 
 new_statement_name() = randstring(Random.RandomDevice(), 36)
 
-# Prepare `sql` as a named server statement and read its description, in one
-# round trip.
-function prepare(style::AbstractPostgresStyle, socket, sql::String, debug::Bool,
-                 server_parameters::Union{Nothing, Dict{String, String}}=nothing)
-    name = new_statement_name()
-    writemessages(socket, debug, ('P', name, sql, Int16(0)), ('D', UInt8('S'), name), ('S',))
-    nparams, cols, types = readprepared(style, socket, debug, server_parameters)
-    waitfor(style, socket, debug, 'Z'; server_parameters=server_parameters)
-    return name, nparams, cols, types
+# Send one segment, optionally closing an old statement first. With parameters
+# (even an empty vector) include Bind and Execute before Sync so a transaction
+# pooler cannot switch backends between Parse and Bind of an unnamed statement.
+function send_prepare(style::AbstractPostgresStyle, socket, name::String, sql::String,
+                      params::Union{Nothing, Vector{Union{String, Missing}}}, debug::Bool,
+                      server_parameters, close_name)
+    parse = ('P', name, sql, Int16(0))
+    describe = ('D', UInt8('S'), name)
+    if params === nothing
+        writemessages(socket, debug, parse, describe, ('S',); close_name)
+    else
+        bind = ('B', "", name, Int16(0), bind_param_count(length(params)), Params(params), Int16(0))
+        writemessages(socket, debug, parse, describe, bind, ('E', "", Int32(0)), ('S',); close_name)
+    end
+    if close_name !== nothing
+        _, len = read_expected(style, socket, debug, '3'; server_parameters)
+        len == 0 || close_and_throw(socket, Error("invalid CloseComplete length from server"))
+    end
+    return
 end
 
 _symbol(ptr, len) = ccall(:jl_symbol_n, Ref{Symbol}, (Ptr{UInt8}, Int), ptr, len)
 
 # The replies to Parse and to Describe of the same statement: its parameter
 # count and its result columns' names and type OIDs.
-function readprepared(style::AbstractPostgresStyle, socket, debug::Bool,
-                      server_parameters::Union{Nothing, Dict{String, String}}=nothing)
-    nparams = 0
-    ncols = 0
-    cols = Symbol[]
-    types = Int[]
+function readprepared(style::AbstractPostgresStyle, socket, name::String, debug::Bool,
+                      server_parameters; sync::Bool=false)
+    parsed = false
     try
-        mt, len = read_expected(style, socket, debug, '1'; server_parameters=server_parameters)
-        skipbytes!(socket, len)
-        mt, len = read_expected(style, socket, debug, 't'; server_parameters=server_parameters)
-        len >= 2 || close_and_throw(socket, Error("truncated ParameterDescription message from server"))
-        nparams = Int(ntoh(read(socket, UInt16)))
-        # the server truncates the count of a statement with more placeholders
-        # than a Bind message can carry, but sends every type OID
-        len == 2 + 4nparams || close_and_throw(socket, Error(len > 2 + 4MAX_BIND_PARAMS ?
-            "statement has more than $MAX_BIND_PARAMS parameters, the most a Bind message can carry" :
-            "invalid ParameterDescription length from server"))
-        skipbytes!(socket, len - 2)
-        mt, len = read_expected(style, socket, debug, 'T', 'n'; server_parameters=server_parameters)
-        if mt == UInt8('n')
-            # no data
-            return nparams, cols, types
+        _, len = read_expected(style, socket, debug, '1'; server_parameters)
+        len == 0 || close_and_throw(socket, Error("invalid ParseComplete length from server"))
+        parsed = true
+        description = read_description(style, socket, debug, server_parameters)
+        if sync
+            _, len = read_expected(style, socket, debug, 'Z'; server_parameters)
+            read_ready_status(socket, len)
         end
-        len >= 2 || close_and_throw(socket, Error("truncated RowDescription message from server"))
-        ncols = Int(ntoh(read(socket, Int16)))
-        ncols >= 0 || close_and_throw(socket, Error("invalid RowDescription column count from server"))
-        buf = readbody(socket, len - 2)
-        i = 1
-        # each field: name (cstring), table oid (4), column number (2),
-        # type oid (4), type length (2), type modifier (4), format code (2).
-        # All offsets are bounds-checked against the buffer actually received:
-        # a short read or a malformed RowDescription must not read past it.
-        GC.@preserve buf while i <= length(buf)
-            stop = findnext(isequal(UInt8(0)), buf, i)
-            stop === nothing && close_and_throw(socket, Error("truncated RowDescription message from server"))
-            name = _symbol(pointer(buf, i), stop - i)
-            i = stop + 1
-            i + 17 <= length(buf) || close_and_throw(socket, Error("truncated RowDescription message from server"))
-            typeId = Int(ntoh(unsafe_load(Ptr{Int32}(pointer(buf, i + 6)))))
-            i += 18
-            push!(types, typeId)
-            push!(cols, name)
-        end
-        length(cols) == ncols || close_and_throw(socket, Error("RowDescription column count does not match its fields"))
-        i == length(buf) + 1 || close_and_throw(socket, Error("RowDescription message has trailing bytes"))
-        return nparams, cols, types
+        return description
     catch err
-        # a deliberately-thrown Error leaves the stream at ReadyForQuery (or
-        # already closed the socket); anything else means we bailed
-        # mid-message and the connection must not be reused
-        err isa Error || close(socket)
+        if !(err isa Error)
+            close(socket)
+        elseif parsed && !isempty(name) && isopen(socket)
+            # Parse succeeded, but Describe or Sync failed. Nobody can use
+            # this name without its description. Preserve the original error.
+            try
+                close_statement(style, socket, name, debug, server_parameters)
+            catch
+                close(socket)
+            end
+        end
         rethrow()
     end
+end
+
+function read_description(style::AbstractPostgresStyle, socket, debug::Bool, server_parameters)
+    cols = Symbol[]
+    types = Int[]
+    mt, len = read_expected(style, socket, debug, 't'; server_parameters)
+    len >= 2 || close_and_throw(socket, Error("truncated ParameterDescription message from server"))
+    nparams = Int(ntoh(read(socket, UInt16)))
+    # the server truncates the count of a statement with more placeholders
+    # than a Bind message can carry, but sends every type OID
+    len == 2 + 4nparams || close_and_throw(socket, Error(len > 2 + 4MAX_BIND_PARAMS ?
+        "statement has more than $MAX_BIND_PARAMS parameters, the most a Bind message can carry" :
+        "invalid ParameterDescription length from server"))
+    skipbytes!(socket, len - 2)
+    mt, len = read_expected(style, socket, debug, 'T', 'n'; server_parameters)
+    if mt == UInt8('n')
+        len == 0 || close_and_throw(socket, Error("invalid NoData length from server"))
+        return nparams, cols, types
+    end
+    len >= 2 || close_and_throw(socket, Error("truncated RowDescription message from server"))
+    ncols = Int(ntoh(read(socket, Int16)))
+    ncols >= 0 || close_and_throw(socket, Error("invalid RowDescription column count from server"))
+    buf = readbody(socket, len - 2)
+    i = 1
+    # each field: name (cstring), table oid (4), column number (2),
+    # type oid (4), type length (2), type modifier (4), format code (2).
+    # All offsets are bounds-checked against the buffer actually received:
+    # a short read or a malformed RowDescription must not read past it.
+    GC.@preserve buf while i <= length(buf)
+        stop = findnext(isequal(UInt8(0)), buf, i)
+        stop === nothing && close_and_throw(socket, Error("truncated RowDescription message from server"))
+        name = _symbol(pointer(buf, i), stop - i)
+        i = stop + 1
+        i + 17 <= length(buf) || close_and_throw(socket, Error("truncated RowDescription message from server"))
+        typeId = Int(ntoh(unsafe_load(Ptr{Int32}(pointer(buf, i + 6)))))
+        i += 18
+        push!(types, typeId)
+        push!(cols, name)
+    end
+    length(cols) == ncols || close_and_throw(socket, Error("RowDescription column count does not match its fields"))
+    i == length(buf) + 1 || close_and_throw(socket, Error("RowDescription message has trailing bytes"))
+    return nparams, cols, types
 end
 
 # One DataRow message, with its body fully read off the socket. Parsing from a
@@ -1263,10 +1311,7 @@ function exec(style::S, socket::BufferedConn, stmtname::String,
     nparams = bind_param_count(length(params))
     # bind, then execute, then sync
     writemessages(socket, debug, ('B', "", stmtname, npformats, nparams, Params(params), Int16(0)), ('E', "", Int32(rowlimit)), ('S',))
-    waitfor(style, socket, debug, '2'; server_parameters=server_parameters)
-    return Exec{S}(style, socket, names, typeIds, type_registry,
-                   server_parameters, debug, Ref{Union{Nothing, String}}(nothing),
-                   Ref{Union{Nothing, Int}}(nothing), Ref{UInt8}(UInt8('I')))
+    return read_bind_result(style, socket, names, typeIds, type_registry, debug, server_parameters)
 end
 
 # A group contains only no-result Bind/Execute pairs followed by one Sync.
@@ -1342,40 +1387,11 @@ function exec_batch(style::AbstractPostgresStyle, socket::BufferedConn,
     end
 end
 
-# Prepare `sql` as the server statement `name` (`""` is the unnamed statement)
-# and run it, in one round trip. There is one Sync, after Parse/Describe/Bind/
-# Execute. A transaction-mode pooler therefore cannot return the backend between
-# dependent protocol messages and replace the unnamed statement with another
-# client's statement. Returns the statement's description, as `prepare` does;
-# `read_new_result` reads what follows.
-function exec_new(style::AbstractPostgresStyle, socket::BufferedConn, name::String, sql::String,
-                  params::Vector{Union{String, Missing}}, debug::Bool, rowlimit::Int,
-                  server_parameters::Dict{String, String})
-    npformats = Int16(0)
-    nparams = bind_param_count(length(params))
-    writemessages(socket, debug,
-        ('P', name, sql, Int16(0)),
-        ('D', UInt8('S'), name),
-        ('B', "", name, npformats, nparams, Params(params), Int16(0)),
-        ('E', "", Int32(rowlimit)),
-        ('S',))
-    return readprepared(style, socket, debug, server_parameters)
-end
-
-function read_new_result(style::S, socket::BufferedConn, names::Vector{Symbol}, typeIds::Vector{Int},
-                         type_registry::Dict{Int, TypeInfo}, debug::Bool,
-                         server_parameters::Dict{String, String}) where {S <: AbstractPostgresStyle}
-    try
-        mt, len = read_expected(style, socket, debug, '2'; server_parameters=server_parameters)
-        skipbytes!(socket, len)
-    catch err
-        # an Error leaves the stream at ReadyForQuery (or already closed the
-        # socket); anything else, such as EOF before the server flushed these
-        # replies, leaves the position unknowable and the socket must never be
-        # reused
-        err isa Error || close(socket)
-        rethrow()
-    end
+function read_bind_result(style::S, socket::BufferedConn, names::Vector{Symbol}, typeIds::Vector{Int},
+                          type_registry::Dict{Int, TypeInfo}, debug::Bool,
+                          server_parameters::Dict{String, String}) where {S <: AbstractPostgresStyle}
+    _, len = read_expected(style, socket, debug, '2'; server_parameters)
+    len == 0 || close_and_throw(socket, Error("invalid BindComplete length from server"))
     return Exec{S}(style, socket, names, typeIds, type_registry, server_parameters, debug,
                    Ref{Union{Nothing, String}}(nothing),
                    Ref{Union{Nothing, Int}}(nothing),

@@ -192,14 +192,20 @@ rows = Tables.rowtable(DBInterface.execute(stmt, ("prepared",)))
 DBInterface.close!(stmt)
 ```
 
-When a program repeats the same SQL, `prepare=true` runs it as one of these cached
-statements without a handle to keep. The first run on a connection prepares the
-statement and runs it in one round trip to the server. Later runs only bind
-parameters to it.
+For repeated SQL, `prepare=true` uses the same cache without requiring a handle.
+On a cache miss the driver prepares and executes the statement in one round
+trip, including any eviction. A hit sends only Bind, Execute and Sync.
+With `statement_cache_maxsize=0`, execution uses the usual unnamed statement.
 
 ```julia
 row = only(DBInterface.execute(conn, raw"SELECT $1::int + 1 AS n", (41,); prepare=true))
 ```
+
+On the first run, PostgreSQL checks the parameter count. A mismatch raises
+`Postgres.PostgresInterfaceError` and leaves an open transaction failed until
+rollback. On a cache hit the driver can reject the count before sending anything.
+The driver never retries a failed execution. If the connection drops before
+the reply arrives, a write may already have run.
 
 Bulk inserts can use `DBInterface.executemany`.
 
@@ -253,7 +259,9 @@ end
 
 Nested transactions use savepoints.
 
-`mode` is SQL that follows `BEGIN`. This one reads the database as of one moment:
+`mode` supplies the SQL following `BEGIN`. Use a trusted constant without
+semicolons. A nonempty mode is accepted only when starting the outermost
+transaction. This example reads from a consistent snapshot.
 
 ```julia
 DBInterface.transaction(conn; mode="ISOLATION LEVEL REPEATABLE READ READ ONLY") do

@@ -1851,7 +1851,9 @@ include("trim_compile_tests.jl")
                         @test settings().read_only == "off"
                     end
                     @test_throws Postgres.API.Error Postgres.start_transaction(conn; mode="NO SUCH MODE")
+                    @test_throws ArgumentError Postgres.start_transaction(conn; mode="READ ONLY; SELECT 1")
                     @test !Postgres.in_transaction(conn)
+                    @test !conn.server_in_transaction
                     @test settings().read_only == "off"
 
                     # A COMMIT that fails server-side (deferred constraint) must
@@ -1946,6 +1948,7 @@ include("trim_compile_tests.jl")
                     DBInterface.execute(conn, "DROP TABLE IF EXISTS rawtx_test")
                     DBInterface.execute(conn, "CREATE TABLE rawtx_test (id int)")
                     DBInterface.execute(conn, "BEGIN")
+                    @test_throws ArgumentError Postgres.start_transaction(conn; mode=snapshot)
                     DBInterface.execute(conn, "INSERT INTO rawtx_test VALUES (1)")
                     Postgres.transaction(conn) do tx
                         DBInterface.execute(tx, "INSERT INTO rawtx_test VALUES (2)")
@@ -2425,6 +2428,8 @@ include("trim_compile_tests.jl")
                     @test only(run_cached(add, (1,))).n == 2
                     @test server_statements() == [add]
                     @test only(run_cached(add, (2,))).n == 3
+                    @test only(run_cached(add, (n for n in 3:3))).n == 4
+                    @test all(ismissing, cached_conn.statements[add].params)
                     @test run_cached(add, (3,), Vector{@NamedTuple{n::Int32}}) == [(n = Int32(4),)]
                     @test run_cached(add, (nothing,), @NamedTuple{n::Union{Int32, Nothing}}) == (n = nothing,)
                     # DBInterface.prepare hands out the same server statement
@@ -2453,6 +2458,21 @@ include("trim_compile_tests.jl")
                     @test mismatch[1].msg == mismatch[2].msg
                     @test Tables.rowtable(run_cached(pair, ("x", nothing)))[1].a == "x"
                     @test server_statements() == sort([divide, pair])
+
+                    # A failed first Bind aborts a raw transaction. After rollback
+                    # the statement still exists, and the cached count is exact.
+                    extra = raw"SELECT $1::int AS n"
+                    DBInterface.execute(cached_conn, "BEGIN")
+                    first_err = connect_err(() -> run_cached(extra, (1, 2, 3)))
+                    @test first_err isa Postgres.PostgresInterfaceError
+                    @test cached_conn.server_in_transaction
+                    aborted = connect_err(() -> DBInterface.execute(cached_conn, "SELECT 1"))
+                    @test aborted isa Postgres.API.Error && aborted.code == "25P02"
+                    DBInterface.execute(cached_conn, "ROLLBACK")
+                    later_err = connect_err(() -> run_cached(extra, (1, 2, 3)))
+                    @test later_err isa Postgres.PostgresInterfaceError && later_err.msg == first_err.msg
+                    @test only(run_cached(extra, (42,))).n == 42
+                    @test server_statements() == sort([pair, extra])
 
                     # A statement that does not parse is not kept.
                     @test_throws Postgres.API.Error run_cached("SELECT * FROM no_such_table_xyz")
@@ -2483,6 +2503,12 @@ include("trim_compile_tests.jl")
                         err
                     end
                     @test err isa Postgres.API.Error && err.code == "0A000"
+                    @test Tables.rowtable(run_cached(shape)) == [(a = 1, b = 2)]
+
+                    # A missing server statement must not poison later uses.
+                    DBInterface.execute(cached_conn, "DEALLOCATE ALL")
+                    lost = connect_err(() -> run_cached(shape))
+                    @test lost isa Postgres.API.Error && lost.code == "26000"
                     @test Tables.rowtable(run_cached(shape)) == [(a = 1, b = 2)]
 
                     # Without a cache there is nothing to keep.

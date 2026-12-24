@@ -93,7 +93,7 @@ Supported keyword arguments. All are also available as DSN/URI options except
 - `sslmode` and `gssencmode` values are case-insensitive. Any other value
   throws an `ArgumentError` when the connection is constructed, before
   connecting, with the message `Postgres.parse_dsn` gives for it.
-- `statement_cache_maxsize`: LRU backend cache size for explicit named prepared
+- `statement_cache_maxsize`: LRU backend cache size for named prepared
   statements (default 100; `0` disables)
 - `reconnect`: automatically reconnect and re-prepare statements if the
   connection is found dead (default `false`; never reconnects mid-transaction)
@@ -316,22 +316,17 @@ function touch_statement!(conn::Connection, stmt)
     return
 end
 
+function lru_statement(conn::Connection)
+    return argmin(stmt -> stmt.last_used, values(conn.statements))
+end
+
 function evict_lru_statement!(conn::Connection)
-    isempty(conn.statements) && return
-    oldest_sql = nothing
-    oldest_stamp = typemax(Int)
-    for (sql, stmt) in conn.statements
-        if stmt.last_used < oldest_stamp
-            oldest_stamp = stmt.last_used
-            oldest_sql = sql
-        end
-    end
-    oldest_sql === nothing && return
-    stmt = pop!(conn.statements, oldest_sql)
+    stmt = lru_statement(conn)
     if !stmt.closed
         API.close_statement(conn.style, conn.socket, stmt.name, conn.debug, conn.server_parameters)
         stmt.closed = true
     end
+    delete!(conn.statements, stmt.sql)
     return
 end
 
@@ -1130,13 +1125,8 @@ Base.close(pool::ConnectionPool) = DBInterface.close!(pool)
 include("execute.jl")
 include("load.jl")
 
-# Transaction control statements run over the simple-query protocol: one
-# atomic message with a single ReadyForQuery, instead of the unnamed
-# Parse/Describe/Bind/Execute sequence whose per-step Syncs let a
-# transaction-mode pooler (pgbouncer, Neon) reassign the server connection
-# mid-sequence and drop the unnamed statement ("unnamed prepared statement
-# does not exist"). Also one network round trip instead of three. Callers
-# must hold conn.lock.
+# Send one transaction control statement using the simple-query protocol.
+# Callers must hold conn.lock.
 function execute_simple(conn::Connection, sql::String; expected_tag::Union{Nothing, String}=nothing)
     # capture the ReadyForQuery status through a Ref so a failed statement
     # (a COMMIT hitting a deferred constraint) still refreshes the tracking:
@@ -1170,16 +1160,19 @@ Postgres.commit) or [`rollback`](@ref Postgres.rollback); prefer
 [`transaction`](@ref Postgres.transaction) or
 [`@transaction`](@ref Postgres.@transaction) for automatic handling.
 
-`mode` is SQL that follows `BEGIN`, such as
-`"ISOLATION LEVEL REPEATABLE READ READ ONLY"`. PostgreSQL sets these when a
-transaction begins, so a `mode` inside an open transaction throws an
-`ArgumentError`.
+`mode` is trusted SQL text following `BEGIN`, such as
+`"ISOLATION LEVEL REPEATABLE READ READ ONLY"`. A semicolon in `mode` or a
+nonempty `mode` inside an open transaction throws an `ArgumentError`.
 """
 function start_transaction(conn::Connection; mode::AbstractString="")
     @lock conn.lock begin
         checkconn(conn)
-        isempty(mode) || !(conn.in_transaction || conn.server_in_transaction) ||
-            throw(ArgumentError("a transaction is already open; its mode was set when it began"))
+        if !isempty(mode)
+            (conn.in_transaction || conn.server_in_transaction) &&
+                throw(ArgumentError("cannot specify a mode inside an open transaction"))
+            # A simple Query can run multiple commands. Allow only BEGIN.
+            occursin(';', mode) && throw(ArgumentError("transaction mode cannot contain a semicolon"))
+        end
         if !conn.in_transaction
             if conn.server_in_transaction
                 # a transaction opened with raw SQL (execute(conn, "BEGIN"))
