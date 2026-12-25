@@ -284,6 +284,45 @@ finally
 end
 ```
 
+## Batches
+
+`DBInterface.execute` waits for the server's answer before the next statement can
+be sent, so ten queries wait for the network ten times. A `Postgres.Batch` sends
+its statements together, usually in one round trip. Large batches use several
+round trips within one transaction. A large parameter may also require a
+separate round trip to read the statement's description before sending the value.
+
+```julia
+batch = Postgres.Batch(conn)
+version = Postgres.queue!(batch, "SELECT version() AS v")
+numbers = Postgres.queue!(batch, raw"SELECT n FROM generate_series(1, $1::int) AS n", (3,))
+only(fetch(version)).v          # sends both statements and waits for both results
+[row.n for row in fetch(numbers)] # already here: [1, 2, 3]
+```
+
+`Postgres.queue!` takes the same parameters and result type as
+`DBInterface.execute`. Nothing is sent until the first `fetch` or a call to
+`Postgres.run!(batch)`, and `close(batch)` drops a batch that has not run. The
+statements run one after another in the order they were queued, so each sees what
+the ones before it wrote.
+
+Use statements that can run in a single transaction. Keep transaction control
+such as `BEGIN` and `COMMIT` outside the batch and run commands that require their
+own transaction separately. A server error rolls back the batch or aborts the
+enclosing transaction. Every `fetch` of a failed batch throws the same error.
+The driver never retries a batch. If the connection drops before the final
+reply, the outcome of a write may be unknown.
+
+All rows are buffered in memory. Each `fetch` decodes its own result. A conversion
+error affects only that result and does not undo writes. With `prepare=true` the
+batch reuses the connection's statement cache. Statements that do not fit run
+unnamed.
+
+The server can hold back every reply until the last statement is done, so a
+connection's `read_timeout` has to leave time for the whole batch. Streaming
+`COPY FROM STDIN` or `COPY TO STDOUT` closes the connection. Use
+`Postgres.copy_from` or `Postgres.copy_to` separately.
+
 ## SQL Scripts
 
 `DBInterface.execute` runs one statement per call. `Postgres.execute_script`

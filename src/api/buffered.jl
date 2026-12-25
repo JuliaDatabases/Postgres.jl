@@ -8,8 +8,9 @@ mutable struct BufferedConn <: IO
     ended::Bool
     scratch::Vector{UInt8}
     read_timeout_ns::Int64 # longest wait for the server's next bytes; 0 for no limit
+    ready_status::UInt8 # last ReadyForQuery status, zero while a batch awaits it
 end
-BufferedConn(io::Transport) = BufferedConn(io, UInt8[], 1, false, Vector{UInt8}(undef, 8192), 0)
+BufferedConn(io::Transport) = BufferedConn(io, UInt8[], 1, false, Vector{UInt8}(undef, 8192), 0, UInt8('I'))
 
 Base.isopen(io::BufferedConn) = isopen(io.transport)
 Base.close(io::BufferedConn) = close(io.transport)

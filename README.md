@@ -126,6 +126,22 @@ Postgres.clear_statement_cache!(conn)
 DBInterface.close!(conn)
 ```
 
+## Batches
+
+`Postgres.Batch` sends several statements together, usually in one round trip.
+Use statements that can run in a single transaction and leave transaction control to the caller.
+
+```julia
+using Postgres, DBInterface
+conn = DBInterface.connect(Postgres.Connection, "host=127.0.0.1;user=postgres;password=postgres;dbname=postgres")
+batch = Postgres.Batch(conn)
+version = Postgres.queue!(batch, "SELECT version() AS v")
+total = Postgres.queue!(batch, raw"SELECT $1::int + $2::int AS total", (20, 22))
+only(fetch(version)).v   # sends both statements and waits for both results
+only(fetch(total)).total # 42, already here
+DBInterface.close!(conn)
+```
+
 ## SQL scripts
 
 `DBInterface.execute` runs one statement per call. `Postgres.execute_script` runs a string of

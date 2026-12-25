@@ -542,6 +542,7 @@ include("execute_fake_server.jl")
 include("connect_timeout_fake_server.jl")
 include("execute_script_fake_server.jl")
 include("executemany.jl")
+include("batch.jl")
 include("notification_deadlines.jl")
 include("read_timeout_fake_server.jl")
 include("trim_compile_tests.jl")
@@ -567,6 +568,7 @@ include("trim_compile_tests.jl")
                 :get_cached_statements, :clear_statement_cache!, :set_statement_cache_maxsize!,
                 :get_server_parameter, :get_server_parameters, :get_statement_timeout, :set_statement_timeout!,
                 :acquire, :release, :with_connection, :describe, :isvalid,
+                :Batch, :BatchResult, :queue!, :run!,
             ])
             @test Set(names(Postgres)) == union(exported, public_names)
         else
@@ -1196,6 +1198,7 @@ include("trim_compile_tests.jl")
     test_connect_timeout_fake_server()
     test_execute_script_fake_server()
     test_executemany_protocol()
+    test_batch_fake_server()
     test_notification_deadlines()
     test_notification_tls_deadlines()
     test_read_timeout_fake_server()
@@ -1210,6 +1213,7 @@ include("trim_compile_tests.jl")
             conn = wait_for_connection(cfg)
             try
                 test_executemany(conn)
+                test_batch(cfg)
                 test_typed_read_compatibility(conn)
                 run_postgres_trim_compile_tests(cfg)
                 @testset "Auth" begin

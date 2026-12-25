@@ -172,6 +172,14 @@ function run_postgres_trim_queries()::Nothing
         _check_profile(profiles[2], Int32(2), "Grace")
         _check(profiles[2].score === missing && profiles[2].deletedAt == DateTime(2024, 2, 1), "unexpected nullable fields")
 
+        batch = Postgres.Batch(conn; prepare=true)
+        batched_profile = Postgres.queue!(batch, TRIM_PROFILE_SELECT * raw"WHERE profile_id = $1", (Int32(1),), TrimProfile)
+        batched_profiles = Postgres.queue!(batch, TRIM_PROFILE_SELECT * "ORDER BY profile_id", nothing, Vector{TrimProfile})
+        batched_update = Postgres.queue!(batch, "UPDATE trim_compile_profiles SET nickname = nickname")
+        _check_profile(fetch(batched_profile), Int32(1), "Ada")
+        _check(length(fetch(batched_profiles)) == 2, "expected two batched profiles")
+        _check(Postgres.rows_affected(fetch(batched_update)) == 2, "unexpected batched rows affected")
+
         totals = DBInterface.execute(conn,
             "SELECT sum(balance)::numeric(10, 2) AS total, count(*) AS rows FROM trim_compile_profiles WHERE balance = 0",
             (), TrimTotals)

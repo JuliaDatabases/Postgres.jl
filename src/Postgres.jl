@@ -1107,6 +1107,7 @@ end
 Base.close(pool::ConnectionPool) = DBInterface.close!(pool)
 
 include("execute.jl")
+include("batch.jl")
 include("load.jl")
 
 # Send one transaction control statement using the simple-query protocol.
@@ -1523,7 +1524,7 @@ end
         "query_logging_enabled, query_logger, notice_callback, notification_callback, parse_dsn, " *
         "validate_dsn, ConnectionParameterError, " *
         "transaction, @transaction, start_transaction, commit, rollback, in_transaction, " *
-        "cursor, execute_script, copy_from, copy_to, load!, listen!, unlisten!, notify!, wait_for_notification, " *
+        "cursor, Batch, BatchResult, queue!, run!, execute_script, copy_from, copy_to, load!, listen!, unlisten!, notify!, wait_for_notification, " *
         "register_type!, register_enum!, register_composite!, register_range!, " *
         "command_tag, rows_affected, cancel_query!, escape_identifier, escape_literal, " *
         "get_cached_statements, clear_statement_cache!, set_statement_cache_maxsize!, " *
