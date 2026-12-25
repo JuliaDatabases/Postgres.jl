@@ -1152,9 +1152,16 @@ function StructUtils.applyeach(style::AbstractPostgresStyle,
     throw(MethodError(StructUtils.applyeach, (style, callback, dr)))
 end
 
-struct Exec{S <: AbstractPostgresStyle}
+# A batch consumes every reply before returning control to the caller. Hold
+# the row bodies until fetch knows which Julia type to decode them into.
+struct BufferedReply
+    rows::Vector{Vector{UInt8}}
+    tag::Union{Nothing, String}
+end
+
+struct Exec{S <: AbstractPostgresStyle, R <: Union{BufferedConn, BufferedReply}}
     style::S
-    socket::BufferedConn
+    source::R
     names::Vector{Symbol}
     typeIds::Vector{Int}
     type_registry::Dict{Int, TypeInfo}
@@ -1168,13 +1175,9 @@ struct Exec{S <: AbstractPostgresStyle}
     tx_status::Base.RefValue{UInt8}
 end
 
-Exec(style::S, socket::BufferedConn, names::Vector{Symbol}, typeIds::Vector{Int},
-     type_registry::Dict{Int, TypeInfo}, server_parameters::Dict{String, String},
-     debug::Bool) where {S <: AbstractPostgresStyle} =
-    Exec{S}(style, socket, names, typeIds, type_registry, server_parameters, debug,
-            Ref{Union{Nothing, String}}(nothing),
-            Ref{Union{Nothing, Int}}(nothing),
-            Ref{UInt8}(UInt8('I')))
+Exec(style::AbstractPostgresStyle, source, names, typeIds, type_registry, server_parameters, debug::Bool) =
+    Exec(style, source, names, typeIds, type_registry, server_parameters, debug,
+         Ref{Union{Nothing, String}}(nothing), Ref{Union{Nothing, Int}}(nothing), Ref{UInt8}(UInt8('I')))
 
 # Read ReadyForQuery's required one-byte transaction status.
 function read_ready_status(socket, len)
@@ -1226,31 +1229,38 @@ function readrow!(r::ReusedRowBuffer, socket, len)
     return resize!(buf, readbytes!(socket, buf, len))
 end
 
-# The rows and command tag that answer an Execute, as they arrived, and a ReadyForQuery
-# after them, so that `applyeach` can read them as it would from the connection.
+# Read through CommandComplete or EmptyQueryResponse. Only the enclosing
+# batch reads ReadyForQuery, once per Sync.
 function read_reply(style::AbstractPostgresStyle, socket, debug::Bool, server_parameters::Dict{String, String})
-    reply = IOBuffer()
-    mt = UInt8('D')
-    while mt == UInt8('D')
+    rows = Vector{UInt8}[]
+    while true
         mt, len = read_expected(style, socket, debug, 'D', 'C', 'I', 'G', 'H'; server_parameters)
-        # The server takes what was sent after a COPY FROM for its data, so the replies
-        # to it never come.
-        (mt == UInt8('G') || mt == UInt8('H')) && close_and_throw(socket, PostgresInterfaceError(
-            "COPY cannot run in a batch; use Postgres.copy_from or Postgres.copy_to"))
-        write_reply(reply, mt, readbody(socket, len))
+        if mt == UInt8('D')
+            push!(rows, readbody(socket, len))
+        elseif mt == UInt8('C')
+            return BufferedReply(rows, commandComplete(len, socket))
+        elseif mt == UInt8('I')
+            len == 0 && isempty(rows) || close_and_throw(socket, Error("invalid EmptyQueryResponse from server"))
+            return BufferedReply(rows, nothing)
+        else
+            # COPY FROM takes the rest of the batch as copy input.
+            close_and_throw(socket, PostgresInterfaceError(
+                "COPY cannot run in a batch; use Postgres.copy_from or Postgres.copy_to"))
+        end
     end
-    write_reply(reply, UInt8('Z'), UInt8[UInt8('I')])
-    return take!(reply)
-end
-
-function write_reply(reply::IOBuffer, mt::UInt8, body::Vector{UInt8})
-    write(reply, mt)
-    write(reply, hton(Int32(4 + length(body))))
-    write(reply, body)
-    return
 end
 
 function StructUtils.applyeach(::AbstractPostgresStyle, f, e::Exec)
+    if e.source isa BufferedReply
+        for (i, buf) in enumerate(e.source.rows)
+            f(i, DataRow(buf, e.names, e.typeIds, e.type_registry))
+        end
+        tag = e.source.tag
+        e.command_tag[] = tag
+        e.rows_affected[] = tag === nothing ? nothing : rows_affected_from_command_tag(tag)
+        return
+    end
+    socket = e.source
     nrows = 0
     server_error = nothing
     consumer_error = nothing
@@ -1258,17 +1268,17 @@ function StructUtils.applyeach(::AbstractPostgresStyle, f, e::Exec)
     copy_out_statement = false
     try
         while true
-            mt, len = readheader(e.socket, e.debug)
+            mt, len = readheader(socket, e.debug)
             if mt == UInt8('E')
                 # error; keep reading until ready-for-query, thrown below
-                server_error = errorResponse(len, e.socket, e.debug)
+                server_error = errorResponse(len, socket, e.debug)
             elseif mt == UInt8('Z')
-                e.tx_status[] = read_ready_status(e.socket, len)
+                e.tx_status[] = read_ready_status(socket, len)
                 break
             elseif mt == UInt8('D')
                 nrows += 1
                 if consumer_error === nothing
-                    row = DataRow(readrow!(f, e.socket, len), e.names, e.typeIds, e.type_registry)
+                    row = DataRow(readrow!(f, socket, len), e.names, e.typeIds, e.type_registry)
                     try
                         f(nrows, row)
                     catch err
@@ -1278,18 +1288,18 @@ function StructUtils.applyeach(::AbstractPostgresStyle, f, e::Exec)
                         consumer_error = err
                     end
                 else
-                    skipbytes!(e.socket, len)
+                    skipbytes!(socket, len)
                 end
             elseif mt == UInt8('C')
                 # command complete
-                tag = commandComplete(len, e.socket)
+                tag = commandComplete(len, socket)
                 e.command_tag[] = tag
                 e.rows_affected[] = rows_affected_from_command_tag(tag)
             elseif mt == UInt8('S')
-                parameterStatus!(e.server_parameters, len, e.socket)
+                parameterStatus!(e.server_parameters, len, socket)
             elseif mt == UInt8('T') || mt == UInt8('n') || mt == UInt8('I')
                 # row description / no data / empty query response
-                skipbytes!(e.socket, len)
+                skipbytes!(socket, len)
             elseif mt == UInt8('G')
                 # CopyInResponse: the statement was a COPY ... FROM STDIN, which
                 # execute doesn't support. Abort the copy with CopyFail so the
@@ -1298,21 +1308,21 @@ function StructUtils.applyeach(::AbstractPostgresStyle, f, e::Exec)
                 # the one sent with Bind/Execute was ignored during copy-in
                 # mode, and the aborted extended-query sequence only reaches
                 # ReadyForQuery once a Sync arrives after the error.
-                skipbytes!(e.socket, len)
+                skipbytes!(socket, len)
                 copy_in_statement = true
-                writemessages(e.socket, e.debug, ('f', "COPY FROM STDIN is not supported via execute"), ('S',))
+                writemessages(socket, e.debug, ('f', "COPY FROM STDIN is not supported via execute"), ('S',))
             elseif mt == UInt8('H') || mt == UInt8('d') || mt == UInt8('c')
                 # CopyOutResponse/CopyData/CopyDone: drain the copy-out stream
                 # through ReadyForQuery; a clear client error is thrown below
                 mt == UInt8('H') && (copy_out_statement = true)
-                skipbytes!(e.socket, len)
+                skipbytes!(socket, len)
             elseif mt == UInt8('A')
                 # notification response
-                notification = notificationResponse(len, e.socket)
+                notification = notificationResponse(len, socket)
                 notification_callback(e.style, notification)
             elseif mt == UInt8('N')
                 # notice response
-                notice = noticeResponse(len, e.socket)
+                notice = noticeResponse(len, socket)
                 notice_callback(e.style, notice)
             else
                 throw(Error("unexpected message type '$(Char(mt))' from server; connection protocol state is corrupted"))
@@ -1322,7 +1332,7 @@ function StructUtils.applyeach(::AbstractPostgresStyle, f, e::Exec)
         # we bailed mid-stream (connection died, desynchronized stream, or a
         # callback threw): the stream position is unknowable, so the
         # connection must never be reused
-        close(e.socket)
+        close(socket)
         # if the server sent an ErrorResponse before the connection died
         # (e.g. the backend was terminated), surface it over the raw IO error
         server_error === nothing || throw(server_error)

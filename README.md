@@ -128,7 +128,8 @@ DBInterface.close!(conn)
 
 ## Batches
 
-`Postgres.Batch` sends several statements in one round trip. The statements succeed or fail together.
+`Postgres.Batch` sends several statements together, usually in one round trip.
+Use statements that can run in a single transaction and leave transaction control to the caller.
 
 ```julia
 using Postgres, DBInterface

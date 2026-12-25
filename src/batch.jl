@@ -1,11 +1,6 @@
-# Several statements in one round trip. Their messages go out in one write that ends in
-# Sync, and the server answers them in order. A statement's rows stay as the server sent
-# them until `fetch` decodes them, so a batch can mix result types, and a row that cannot
-# be decoded does not disturb the replies after it.
-
-# The most bytes of messages sent before their replies are read. The server stops reading
-# once it has more to say than the connection can hold, and this much still fits in the
-# buffers on the way to it.
+# Statements in a group share a single Sync. Bound the messages still to
+# be sent when the server starts replying, so a large reply cannot block
+# both sides while the client is writing the next statement.
 const MAX_BATCH_WRITE_BYTES = 16 * 1024
 
 mutable struct BatchStatement{S <: API.AbstractPostgresStyle}
@@ -16,7 +11,10 @@ mutable struct BatchStatement{S <: API.AbstractPostgresStyle}
     replaces::Union{Nothing, Statement{S}} # the cached statement to close first
     names::Vector{Symbol}
     typeIds::Vector{Int}
-    reply::Vector{UInt8} # rows and command tag, as the server sent them
+    reply::Union{Nothing, API.BufferedReply}
+
+    BatchStatement{S}(sql::String, params::Vector{Union{String, Missing}}) where {S <: API.AbstractPostgresStyle} =
+        new{S}(sql, params, "", true, nothing, Symbol[], Int[], nothing)
 end
 
 """
@@ -34,15 +32,17 @@ Statements to run together in one round trip to the server. Add each one with
 Nothing is sent until the first `fetch` or a call to [`run!`](@ref Postgres.run!). The
 statements then run one after another, in the order they were added.
 
-A batch succeeds or fails as a whole. Outside a transaction it is one of its own, so an
-error undoes every statement in it. Inside a transaction an error aborts that transaction,
-as it does for a single statement. `run!` and every `fetch` of a failed batch throw its
-error. `COPY` cannot run in a batch, and closes the connection.
+Use statements that can run together in one transaction. Leave transaction control
+to the caller. Large batches may take several round trips within that transaction.
+A server error rolls back the batch or aborts the enclosing transaction. `run!` and
+every `fetch` of a failed batch throw its error. A decoding error affects only that
+`fetch` and does not undo writes. `COPY FROM STDIN` and `COPY TO STDOUT` close the
+connection.
 
 The server can hold back every reply until the last statement is done, so a connection's
 `read_timeout` has to leave time for the whole batch.
 
-With `prepare=true` the statements run as cached prepared statements, as in
+With `prepare=true` statements that fit in the cache run as cached prepared statements, as in
 [`DBInterface.execute`](@ref DBInterface.execute(::Postgres.Connection, ::AbstractString)).
 """
 mutable struct Batch{S <: API.AbstractPostgresStyle}
@@ -57,7 +57,7 @@ Batch(conn::Connection{Statement{S}, S}; prepare::Bool=false) where {S <: API.Ab
     Batch{S}(conn, prepare, BatchStatement{S}[], false, nothing)
 
 "Whether a [`Batch`](@ref Postgres.Batch) still takes statements: it has neither run nor been closed."
-Base.isopen(batch::Batch) = !batch.ran
+Base.isopen(batch::Batch) = @lock batch.conn.lock !batch.ran
 
 """
     close(batch::Postgres.Batch)
@@ -70,14 +70,17 @@ function Base.close(batch::Batch)
         batch.ran && return
         batch.ran = true
         batch.error = PostgresInterfaceError("the batch was closed before it ran")
+        foreach(statement -> empty!(statement.params), batch.statements)
         empty!(batch.statements)
     end
     return
 end
 
 # Without the parameters, which can hold credentials or personal data.
-Base.show(io::IO, batch::Batch) =
-    print(io, "Postgres.Batch(", length(batch.statements), " statements, ", batch.ran ? "run" : "not run", ")")
+function Base.show(io::IO, batch::Batch)
+    count, ran = @lock batch.conn.lock (length(batch.statements), batch.ran)
+    print(io, "Postgres.Batch(", count, " statements, ", ran ? "run" : "not run", ")")
+end
 
 """
     Postgres.BatchResult{T}
@@ -105,7 +108,7 @@ function queue!(batch::Batch{S}, sql::AbstractString, params=nothing, ::Type{T}=
     occursin('\0', sql_str) && throw(PostgresInterfaceError("PostgreSQL protocol strings cannot contain a NUL byte"))
     values = build_unchecked_params(params)
     API.bind_param_count(length(values))
-    statement = BatchStatement{S}(sql_str, values, "", true, nothing, Symbol[], Int[], UInt8[])
+    statement = BatchStatement{S}(sql_str, values)
     @lock batch.conn.lock begin
         batch.ran && throw(ArgumentError("this batch has already run; start a new one"))
         push!(batch.statements, statement)
@@ -117,7 +120,7 @@ function Base.fetch(result::BatchResult{T}) where {T}
     run!(result.batch)
     conn, statement = result.batch.conn, result.statement
     @lock conn.lock begin
-        reply = API.BufferedConn(conn.socket, statement.reply)
+        reply = something(statement.reply)
         return decode(T, API.Exec(conn.style, reply, statement.names, statement.typeIds, conn.type_registry,
                                   conn.server_parameters, conn.debug))
     end
@@ -143,6 +146,7 @@ function run!(batch::Batch)
         try
             isempty(batch.statements) || run_statements!(batch)
         catch err
+            isopen(conn.socket) || (conn.server_in_transaction = false)
             batch.error = err
             rethrow()
         finally
@@ -170,27 +174,40 @@ end
 function run_statements!(batch::Batch)
     conn, statements = batch.conn, batch.statements
     checkconn(conn)
-    if batch.prepare
-        for statement in statements
-            cached = get(conn.statements, statement.sql, nothing)
-            nparams = length(statement.params)
-            cached === nothing || cached.nparams == nparams || param_mismatch(cached.sql, cached.nparams, nparams)
-        end
-    end
-    # Each write ends in its own Sync, so several only succeed or fail as one inside a
-    # transaction.
-    if conn.in_transaction || conn.server_in_transaction || length(statements) == 1 ||
-       sum(write_bytes, statements) <= MAX_BATCH_WRITE_BYTES
-        write_and_read!(batch)
-    else
+    batch.prepare && conn.statement_cache_maxsize > 0 && name_statements!(conn, statements)
+    # Each Sync can commit. Keep multiple groups together and pin the
+    # backend across a separate Describe and Bind on a transaction pooler.
+    multiple = length(statements) == 1 ? separate_bind(only(statements)) :
+               sum(write_bytes, statements) > MAX_BATCH_WRITE_BYTES
+    if multiple && !conn.in_transaction && !conn.server_in_transaction
         transaction(_ -> write_and_read!(batch), conn)
+    else
+        write_and_read!(batch)
     end
     return
 end
 
-# At least the bytes that `write_statement!` writes.
-write_bytes(statement::BatchStatement) =
-    256 + sizeof(statement.sql) + API.msgsizeof(API.Params(statement.params))
+# Include the five-byte message headers and count Sync even for a partial
+# group. Bind, Execute and Sync have 13, 10 and 5 fixed bytes respectively.
+bind_bytes(statement::BatchStatement) =
+    28 + sizeof(statement.name) + API.msgsizeof(API.Params(statement.params))
+
+function write_bytes(statement::BatchStatement)
+    bytes = bind_bytes(statement)
+    old = statement.replaces
+    old === nothing || (bytes += 7 + sizeof(old.name)) # Close
+    if statement.parses
+        bytes += 9 + sizeof(statement.name) + sizeof(statement.sql) # Parse
+        bytes += 7 + sizeof(statement.name) # Describe
+    end
+    return bytes
+end
+
+# Even a single statement can deadlock when a large RowDescription or
+# notice precedes a large Bind. PostgreSQL consumes each complete message
+# before replying to it, so send a large Bind on its own with Execute/Sync.
+separate_bind(statement::BatchStatement) =
+    statement.parses && 7 + sizeof(statement.name) + bind_bytes(statement) > MAX_BATCH_WRITE_BYTES
 
 function write_and_read!(batch::Batch)
     statements = batch.statements
@@ -201,91 +218,93 @@ function write_and_read!(batch::Batch)
         while stop < length(statements) && (bytes += write_bytes(statements[stop + 1])) <= MAX_BATCH_WRITE_BYTES
             stop += 1
         end
-        write_and_read!(batch, start:stop)
+        if start == stop && separate_bind(statements[start])
+            write_and_read!(batch, start:stop, true)
+        end
+        write_and_read!(batch, start:stop, false)
         start = stop + 1
     end
     return
 end
 
-function write_and_read!(batch::Batch, range::UnitRange{Int})
+function write_and_read!(batch::Batch, range::UnitRange{Int}, describe_only::Bool)
     conn, statements = batch.conn, batch.statements
-    if batch.prepare && conn.statement_cache_maxsize > 0
-        name_statements!(conn, @view(statements[range]))
-    end
     buf = IOBuffer()
     for i in range
-        write_statement!(buf, statements[i], conn.debug)
+        write_statement!(buf, statements[i], conn.debug, describe_only)
     end
     API._write_message_to_buffer(buf, conn.debug, ('S',))
     reading = first(range)
+    socket = conn.socket
+    socket.ready_status = 0 # only a new ReadyForQuery permits reuse
     try
-        API.write_all(conn.socket, take!(buf))
+        API.write_all(socket, take!(buf))
         for i in range
             reading = i
-            read_statement!(conn, statements[i])
+            read_statement!(conn, statements[i], describe_only)
         end
-        _, len = API.read_expected(conn.style, conn.socket, conn.debug, 'Z'; conn.server_parameters)
-        API.read_ready_status(conn.socket, len)
+        _, len = API.read_expected(conn.style, socket, conn.debug, 'Z'; conn.server_parameters)
+        API.read_ready_status(socket, len)
     catch err
-        # The server skipped the rest, so the statements they were to replace are still there.
-        for i in range
-            kept = statements[i].replaces
-            kept === nothing || (conn.statements[kept.sql] = kept; kept.closed = false)
-        end
-        # Replies are unread, unless the server's own error ended them.
-        err isa API.Error || close(conn.socket)
+        # A protocol or callback failure can itself be an API.Error. Only
+        # a drained ErrorResponse leaves a usable connection.
+        socket.ready_status == 0 && close(socket)
         failed = statements[reading]
         stmt = isempty(failed.name) ? nothing : get(conn.statements, failed.sql, nothing)
-        if stmt !== nothing && err isa API.Error
+        if stmt !== nothing && err isa API.Error && isopen(socket)
             nparams = length(failed.params)
             err.code == "08P01" && nparams != stmt.nparams && param_mismatch(stmt.sql, stmt.nparams, nparams)
             discard_rejected_statement!(stmt, err)
         end
         rethrow()
     finally
-        # An open socket is at ReadyForQuery, also after a server error.
-        isopen(conn.socket) && (conn.server_in_transaction = API.in_transaction_status(conn.socket.ready_status))
+        conn.server_in_transaction = isopen(socket) && API.in_transaction_status(socket.ready_status)
     end
     return
 end
 
-# Decide which server statement each one of a write runs as. A statement that is new to the
-# connection gets a name and a place in the cache, as long as the write leaves one free.
+# Reserve existing names across the whole batch, even when it needs several
+# writes. Change the cache only as the server acknowledges Close and Parse.
 function name_statements!(conn::Connection, statements)
-    clock = conn.statement_clock
-    added = Dict{String, String}() # the names of new statements, by their SQL
+    names = Dict{String, String}()
     for statement in statements
         cached = get(conn.statements, statement.sql, nothing)
-        cached === nothing || touch_statement!(conn, cached)
+        cached === nothing && continue
+        nparams = length(statement.params)
+        cached.nparams == nparams || param_mismatch(cached.sql, cached.nparams, nparams)
+        names[statement.sql] = cached.name
     end
+    free = conn.statement_cache_maxsize - length(conn.statements)
+    victims = nothing
     for statement in statements
-        cached = get(conn.statements, statement.sql, nothing)
-        name = cached === nothing ? get(added, statement.sql, nothing) : cached.name
+        name = get(names, statement.sql, nothing)
         if name !== nothing
             statement.name = name
             statement.parses = false
-            continue
+        elseif length(names) < conn.statement_cache_maxsize
+            if free > 0
+                free -= 1
+            else
+                if victims === nothing
+                    victims = [s for s in values(conn.statements) if !haskey(names, s.sql)]
+                    sort!(victims; by=s -> s.last_used, rev=true)
+                end
+                statement.replaces = pop!(victims)
+            end
+            statement.name = names[statement.sql] = API.new_statement_name()
         end
-        if length(conn.statements) + length(added) >= conn.statement_cache_maxsize
-            isempty(conn.statements) && continue
-            old = lru_statement(conn)
-            old.last_used > clock && continue # this write runs it
-            delete!(conn.statements, old.sql)
-            old.closed = true
-            statement.replaces = old
-        end
-        statement.name = added[statement.sql] = API.new_statement_name()
     end
     return
 end
 
-function write_statement!(buf::IOBuffer, statement::BatchStatement, debug::Bool)
+function write_statement!(buf::IOBuffer, statement::BatchStatement, debug::Bool, describe_only::Bool)
     old, name = statement.replaces, statement.name
     old === nothing || API._write_message_to_buffer(buf, debug, ('C', UInt8('S'), old.name))
     if statement.parses
         API._write_message_to_buffer(buf, debug, ('P', name, statement.sql, Int16(0)))
         API._write_message_to_buffer(buf, debug, ('D', UInt8('S'), name))
     end
+    describe_only && return
     nparams = API.bind_param_count(length(statement.params))
     API._write_message_to_buffer(buf, debug,
         ('B', "", name, Int16(0), nparams, API.Params(statement.params), Int16(0)))
@@ -293,10 +312,13 @@ function write_statement!(buf::IOBuffer, statement::BatchStatement, debug::Bool)
     return
 end
 
-function read_statement!(conn::Connection, statement::BatchStatement)
+function read_statement!(conn::Connection, statement::BatchStatement, describe_only::Bool)
     style, socket, debug, parameters = conn.style, conn.socket, conn.debug, conn.server_parameters
-    if statement.replaces !== nothing
+    old = statement.replaces
+    if old !== nothing
         API.read_empty(style, socket, debug, '3', "invalid CloseComplete length from server", parameters)
+        delete!(conn.statements, old.sql)
+        old.closed = true
         statement.replaces = nothing
     end
     if statement.parses
@@ -304,10 +326,13 @@ function read_statement!(conn::Connection, statement::BatchStatement)
         statement.names, statement.typeIds = names, typeIds
         isempty(statement.name) || (conn.statements[statement.sql] =
             new_statement(conn, statement.name, statement.sql, nparams, names, typeIds, true))
-    else
+        statement.parses = false
+    elseif !isempty(statement.name)
         cached = conn.statements[statement.sql]
+        touch_statement!(conn, cached)
         statement.names, statement.typeIds = cached.names, cached.typeIds
     end
+    describe_only && return
     API.read_empty(style, socket, debug, '2', "invalid BindComplete length from server", parameters)
     statement.reply = API.read_reply(style, socket, debug, parameters)
     return

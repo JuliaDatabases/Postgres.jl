@@ -32,6 +32,99 @@ function test_batch_fake_server()
             close(conn)
         end
     end
+    @testset "multi-statement writes stay within the wire budget" begin
+        sizes = Int[]
+        with_fake_server(serve_idle(sock -> begin
+            read_unnamed_segment(sock)
+            reply = no_data_replies("BEGIN")
+            reply[end] = UInt8('T')
+            send(sock, reply)
+            bytes = 0
+            while true
+                code, body = read_message(sock)
+                bytes += 5 + length(body)
+                if code == 'P'
+                    send(sock, pgmsg('1', UInt8[]))
+                elseif code == 'D'
+                    send(sock, vcat(pgmsg('t', vcat(be16(1), be32(25))), pgmsg('n', UInt8[])))
+                elseif code == 'B'
+                    send(sock, pgmsg('2', UInt8[]))
+                elseif code == 'E'
+                    send(sock, pgmsg('C', vcat(codeunits("INSERT 0 1"), 0x00)))
+                elseif code == 'S'
+                    push!(sizes, bytes)
+                    bytes = 0
+                    send(sock, pgmsg('Z', [UInt8('T')]))
+                elseif code == 'X'
+                    return
+                else
+                    error("unexpected message $code")
+                end
+            end
+        end)) do port, accepted
+            conn = execute_connection(port)
+            DBInterface.execute(conn, "BEGIN")
+            batch = Postgres.Batch(conn; prepare=true)
+            for i in 1:100
+                Postgres.queue!(batch, raw"INSERT INTO t VALUES ($1)", (repeat("é", 100),))
+            end
+            Postgres.run!(batch)
+            @test length(sizes) == 2
+            @test maximum(sizes) <= Postgres.MAX_BATCH_WRITE_BYTES
+            close(conn)
+        end
+    end
+    @testset "large Bind follows the description, even for one statement" begin
+        received = String[]
+        with_fake_server(serve_idle(sock -> begin
+            read_message(sock) == ('Q', vcat(codeunits("BEGIN"), 0x00)) || error("expected BEGIN")
+            send(sock, vcat(pgmsg('C', vcat(codeunits("BEGIN"), 0x00)), pgmsg('Z', [UInt8('T')])))
+            push!(received, read_batch(sock))
+            last(received) == "PDS" || error("expected a separate Describe before Bind")
+            send(sock, vcat(pgmsg('1', UInt8[]), pgmsg('t', vcat(be16(1), be32(25))),
+                            row_description([("n", 23)]), pgmsg('Z', [UInt8('T')])))
+            push!(received, read_batch(sock))
+            send(sock, vcat(pgmsg('2', UInt8[]), data_row(["100000"]),
+                            pgmsg('C', vcat(codeunits("SELECT 1"), 0x00)), pgmsg('Z', [UInt8('T')])))
+            read_message(sock) == ('Q', vcat(codeunits("COMMIT"), 0x00)) || error("expected COMMIT")
+            send(sock, vcat(pgmsg('C', vcat(codeunits("COMMIT"), 0x00)), pgmsg('Z', [UInt8('I')])))
+        end)) do port, accepted
+            conn = execute_connection(port)
+            batch = Postgres.Batch(conn)
+            n = Postgres.queue!(batch, raw"SELECT length($1::text) AS n", (repeat("v", 100_000),))
+            @test only(fetch(n)).n == 100_000
+            @test received == ["PDS", "BES"]
+            @test !conn.server_in_transaction
+            close(conn)
+        end
+    end
+    @testset "an incomplete error response or invalid command tag ends the session" begin
+        for failure in (error_response("ERROR", "22012", "division by zero"),
+                        vcat(pgmsg('1', UInt8[]), pgmsg('t', be16(0)), pgmsg('n', UInt8[]),
+                             pgmsg('2', UInt8[]), pgmsg('C', UInt8[0x49]), pgmsg('Z', [UInt8('T')])))
+            with_fake_server(serve_idle(sock -> begin
+                read_unnamed_segment(sock)
+                reply = no_data_replies("BEGIN")
+                reply[end] = UInt8('T')
+                send(sock, reply)
+                read_batch(sock)
+                send(sock, failure)
+                close(sock)
+            end)) do port, accepted
+                conn = execute_connection(port; reconnect=true)
+                DBInterface.execute(conn, "BEGIN")
+                @test conn.server_in_transaction
+                batch = Postgres.Batch(conn)
+                result = Postgres.queue!(batch, "SELECT 1/0")
+                err = connect_err(() -> Postgres.run!(batch))
+                @test err isa Postgres.Error
+                @test !isopen(conn)
+                @test !conn.server_in_transaction
+                @test connect_err(() -> fetch(result)) === err
+                @test accepted[] == 1
+            end
+        end
+    end
     @testset "connection lost after the first statement's replies" begin
         with_fake_server(serve_idle(sock -> begin
             read_batch(sock)
@@ -114,8 +207,9 @@ function test_batch(cfg)
         @test only(fetch(one)).n == 1
         DBInterface.execute(conn, "CREATE TEMP TABLE batch_closed (id int)")
         batch = Postgres.Batch(conn)
-        added = Postgres.queue!(batch, "INSERT INTO batch_closed VALUES (1)")
+        added = Postgres.queue!(batch, raw"INSERT INTO batch_closed VALUES ($1)", (1,))
         close(batch)
+        @test isempty(added.statement.params)
         @test !isopen(batch)
         for use in (() -> fetch(added), () -> Postgres.run!(batch))
             err = connect_err(use)
@@ -223,19 +317,34 @@ function test_batch(cfg)
         @test run_prepared("SELECT 5", "SELECT 6", "SELECT 7", "SELECT 8", "SELECT 5") == [5, 6, 7, 8, 5]
         @test cached() == ["SELECT 5", "SELECT 6", "SELECT 7"]
         @test server_statements(conn) == 3
-        # a statement that the server never got to replace is still there
+        # The last use of 5 makes 6 the oldest. The server never reaches
+        # the Close for 7, so that name is still valid after the error.
         batch = Postgres.Batch(conn; prepare=true)
         Postgres.queue!(batch, "SELECT 1/0")
         Postgres.queue!(batch, "SELECT 9")
         @test connect_err(() -> Postgres.run!(batch)).code == "22012"
-        @test cached() == ["SELECT 1/0", "SELECT 6", "SELECT 7"]
+        @test cached() == ["SELECT 1/0", "SELECT 5", "SELECT 7"]
         @test server_statements(conn) == 3
-        @test run_prepared("SELECT 6", "SELECT 7") == [6, 7]
+        @test run_prepared("SELECT 5", "SELECT 7") == [5, 7]
         # a handle and a batch share the cached statement
-        handle = DBInterface.prepare(conn, "SELECT 6")
-        @test run_prepared("SELECT 6") == [6]
-        @test first(only(DBInterface.execute(handle))) == 6
+        handle = DBInterface.prepare(conn, "SELECT 5")
+        @test run_prepared("SELECT 5") == [5]
+        @test first(only(DBInterface.execute(handle))) == 5
         @test server_statements(conn) == 3
+        close(conn)
+
+        conn = connect(statement_cache_maxsize=2)
+        @test run_prepared("SELECT 1", "SELECT 2") == [1, 2]
+        original = Postgres.get_cached_statements(conn)["SELECT 1"].name
+        # The second group needs the oldest statement. Keep its server
+        # name and evict the other one instead, even across a Sync.
+        large_sql = "SELECT 3 " * repeat(" ", Postgres.MAX_BATCH_WRITE_BYTES)
+        @test run_prepared(large_sql, "SELECT 1") == [3, 1]
+        @test Postgres.get_cached_statements(conn)["SELECT 1"].name == original
+        @test cached() == ["SELECT 1", large_sql]
+        @test run_prepared("SELECT 4") == [4]
+        @test cached() == ["SELECT 1", "SELECT 4"]
+        @test server_statements(conn) == 2
         close(conn)
 
         conn = connect(statement_cache_maxsize=0)

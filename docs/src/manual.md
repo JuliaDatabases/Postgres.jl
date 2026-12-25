@@ -288,7 +288,9 @@ end
 
 `DBInterface.execute` waits for the server's answer before the next statement can
 be sent, so ten queries wait for the network ten times. A `Postgres.Batch` sends
-its statements together and waits once.
+its statements together, usually in one round trip. Large batches use several
+round trips within one transaction. A large parameter may also require a
+separate round trip to read the statement's description before sending the value.
 
 ```julia
 batch = Postgres.Batch(conn)
@@ -304,14 +306,22 @@ only(fetch(version)).v          # sends both statements and waits for both resul
 statements run one after another in the order they were queued, so each sees what
 the ones before it wrote.
 
-A batch succeeds or fails as a whole: outside a transaction, an error undoes
-every statement in it. Inside a transaction, an error aborts that transaction.
-Every `fetch` of a failed batch throws the error. With `prepare=true` the
-statements are cached prepared statements, as in `DBInterface.execute`.
+Use statements that can run in a single transaction. Keep transaction control
+such as `BEGIN` and `COMMIT` outside the batch and run commands that require their
+own transaction separately. A server error rolls back the batch or aborts the
+enclosing transaction. Every `fetch` of a failed batch throws the same error.
+The driver never retries a batch. If the connection drops before the final
+reply, the outcome of a write may be unknown.
+
+All rows are buffered in memory. Each `fetch` decodes its own result. A conversion
+error affects only that result and does not undo writes. With `prepare=true` the
+batch reuses the connection's statement cache. Statements that do not fit run
+unnamed.
 
 The server can hold back every reply until the last statement is done, so a
-connection's `read_timeout` has to leave time for the whole batch. `COPY` cannot
-run in a batch, and closes the connection.
+connection's `read_timeout` has to leave time for the whole batch. Streaming
+`COPY FROM STDIN` or `COPY TO STDOUT` closes the connection. Use
+`Postgres.copy_from` or `Postgres.copy_to` separately.
 
 ## SQL Scripts
 
