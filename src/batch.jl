@@ -234,30 +234,19 @@ function write_and_read!(batch::Batch, range::UnitRange{Int}, describe_only::Boo
         write_statement!(buf, statements[i], conn.debug, describe_only)
     end
     API._write_message_to_buffer(buf, conn.debug, ('S',))
-    reading = first(range)
     socket = conn.socket
     socket.ready_status = 0 # only a new ReadyForQuery permits reuse
     try
         API.write_all(socket, take!(buf))
         for i in range
-            reading = i
             read_statement!(conn, statements[i], describe_only)
         end
         _, len = API.read_expected(conn.style, socket, conn.debug, 'Z'; conn.server_parameters)
         API.read_ready_status(socket, len)
-    catch err
-        # A protocol or callback failure can itself be an API.Error. Only
-        # a drained ErrorResponse leaves a usable connection.
-        socket.ready_status == 0 && close(socket)
-        failed = statements[reading]
-        stmt = isempty(failed.name) ? nothing : get(conn.statements, failed.sql, nothing)
-        if stmt !== nothing && err isa API.Error && isopen(socket)
-            nparams = length(failed.params)
-            err.code == "08P01" && nparams != stmt.nparams && param_mismatch(stmt.sql, stmt.nparams, nparams)
-            discard_rejected_statement!(stmt, err)
-        end
-        rethrow()
     finally
+        # A protocol or callback failure can itself be an API.Error. Only
+        # a drained ErrorResponse leaves a usable connection on failure.
+        socket.ready_status == 0 && close(socket)
         conn.server_in_transaction = isopen(socket) && API.in_transaction_status(socket.ready_status)
     end
     return
@@ -333,7 +322,14 @@ function read_statement!(conn::Connection, statement::BatchStatement, describe_o
         statement.names, statement.typeIds = cached.names, cached.typeIds
     end
     describe_only && return
-    API.read_empty(style, socket, debug, '2', "invalid BindComplete length from server", parameters)
+    try
+        API.read_empty(style, socket, debug, '2', "invalid BindComplete length from server", parameters)
+    catch err
+        if err isa API.Error && !isempty(statement.name) && isopen(socket)
+            handle_bind_error!(conn.statements[statement.sql], length(statement.params), err)
+        end
+        rethrow()
+    end
     statement.reply = API.read_reply(style, socket, debug, parameters)
     return
 end

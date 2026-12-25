@@ -633,14 +633,17 @@ end
         API.read_bind_result(conn.style, conn.socket, names, typeIds, conn.type_registry, debug,
                              conn.server_parameters)
     catch err
-        # A count mismatch is a Bind protocol violation. Preserve other errors,
-        # including cancellation and session termination, even if counts differ.
-        if stmt !== nothing && err isa API.Error
-            err.code == "08P01" && nparams != length(values) && param_mismatch(sql, nparams, length(values))
-            discard_rejected_statement!(stmt, err)
-        end
+        stmt !== nothing && err isa API.Error && handle_bind_error!(stmt, length(values), err)
         rethrow()
     end
+end
+
+# Only interpret these codes while waiting for BindComplete. A function
+# called by Execute can raise the same error about an unrelated statement.
+function handle_bind_error!(stmt::Statement, supplied::Int, err::API.Error)
+    err.code == "08P01" && supplied != stmt.nparams && param_mismatch(stmt.sql, stmt.nparams, supplied)
+    discard_rejected_statement!(stmt, err)
+    return
 end
 
 function DBInterface.execute(stmt::Statement, params=nothing, ::Type{T}=Any; debug::Bool=false) where {T}

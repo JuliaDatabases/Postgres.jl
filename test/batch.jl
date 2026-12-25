@@ -352,6 +352,18 @@ function test_batch(cfg)
         @test server_statements(conn) == 0
         close(conn)
     end
+    @testset "an error after Bind does not invalidate the prepared statement" begin
+        conn = connect(statement_cache_maxsize=1)
+        sql = raw"DO $$ BEGIN RAISE EXCEPTION 'inner statement missing' USING ERRCODE = '26000'; END $$"
+        for _ in 1:2
+            batch = Postgres.Batch(conn; prepare=true)
+            result = Postgres.queue!(batch, sql)
+            @test connect_err(() -> fetch(result)).code == "26000"
+            @test haskey(Postgres.get_cached_statements(conn), sql)
+            @test server_statements(conn) == 1
+        end
+        close(conn)
+    end
     @testset "a cached statement whose columns changed" begin
         conn = connect()
         DBInterface.execute(conn, "CREATE TEMP TABLE batch_ddl (a int)")
