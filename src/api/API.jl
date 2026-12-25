@@ -353,8 +353,13 @@ function writemessages(socket, debug::Bool, msgs::Vararg{Tuple, N}; close_name=n
     buf = IOBuffer()
     close_name === nothing || _write_message_to_buffer(buf, debug, ('C', UInt8('S'), close_name))
     _write_messages_to_buffer(buf, debug, msgs)
+    write_all(socket, take!(buf))
+    return
+end
+
+function write_all(socket, messages::Vector{UInt8})
     try
-        write(socket, take!(buf))
+        write(socket, messages)
         flush(socket)
     catch
         # A partial segment cannot be resumed or safely retried.
@@ -1014,10 +1019,7 @@ function send_prepare(style::AbstractPostgresStyle, socket, name::String, sql::S
         bind = ('B', "", name, Int16(0), bind_param_count(length(params)), Params(params), Int16(0))
         writemessages(socket, debug, parse, describe, bind, ('E', "", Int32(0)), ('S',); close_name)
     end
-    if close_name !== nothing
-        _, len = read_expected(style, socket, debug, '3'; server_parameters)
-        len == 0 || close_and_throw(socket, Error("invalid CloseComplete length from server"))
-    end
+    close_name === nothing || read_empty(style, socket, debug, '3', "invalid CloseComplete length from server", server_parameters)
     return
 end
 
@@ -1029,8 +1031,7 @@ function readprepared(style::AbstractPostgresStyle, socket, name::String, debug:
                       server_parameters; sync::Bool=false)
     parsed = false
     try
-        _, len = read_expected(style, socket, debug, '1'; server_parameters)
-        len == 0 || close_and_throw(socket, Error("invalid ParseComplete length from server"))
+        read_empty(style, socket, debug, '1', "invalid ParseComplete length from server", server_parameters)
         parsed = true
         description = read_description(style, socket, debug, server_parameters)
         if sync
@@ -1167,12 +1168,21 @@ struct Exec{S <: AbstractPostgresStyle}
     tx_status::Base.RefValue{UInt8}
 end
 
+Exec(style::S, socket::BufferedConn, names::Vector{Symbol}, typeIds::Vector{Int},
+     type_registry::Dict{Int, TypeInfo}, server_parameters::Dict{String, String},
+     debug::Bool) where {S <: AbstractPostgresStyle} =
+    Exec{S}(style, socket, names, typeIds, type_registry, server_parameters, debug,
+            Ref{Union{Nothing, String}}(nothing),
+            Ref{Union{Nothing, Int}}(nothing),
+            Ref{UInt8}(UInt8('I')))
+
 # Read ReadyForQuery's required one-byte transaction status.
 function read_ready_status(socket, len)
     len == 1 || close_and_throw(socket, Error("invalid ReadyForQuery message length from server"))
     status = read(socket, UInt8)
     status in (UInt8('I'), UInt8('T'), UInt8('E')) ||
         close_and_throw(socket, Error("invalid ReadyForQuery transaction status from server"))
+    socket isa BufferedConn && (socket.ready_status = status)
     return status
 end
 
@@ -1214,6 +1224,30 @@ function readrow!(r::ReusedRowBuffer, socket, len)
     # emptied first, so growing it copies none of the previous row's bytes
     buf = resize!(empty!(r.buf), len)
     return resize!(buf, readbytes!(socket, buf, len))
+end
+
+# The rows and command tag that answer an Execute, as they arrived, and a ReadyForQuery
+# after them, so that `applyeach` can read them as it would from the connection.
+function read_reply(style::AbstractPostgresStyle, socket, debug::Bool, server_parameters::Dict{String, String})
+    reply = IOBuffer()
+    mt = UInt8('D')
+    while mt == UInt8('D')
+        mt, len = read_expected(style, socket, debug, 'D', 'C', 'I', 'G', 'H'; server_parameters)
+        # The server takes what was sent after a COPY FROM for its data, so the replies
+        # to it never come.
+        (mt == UInt8('G') || mt == UInt8('H')) && close_and_throw(socket, PostgresInterfaceError(
+            "COPY cannot run in a batch; use Postgres.copy_from or Postgres.copy_to"))
+        write_reply(reply, mt, readbody(socket, len))
+    end
+    write_reply(reply, UInt8('Z'), UInt8[UInt8('I')])
+    return take!(reply)
+end
+
+function write_reply(reply::IOBuffer, mt::UInt8, body::Vector{UInt8})
+    write(reply, mt)
+    write(reply, hton(Int32(4 + length(body))))
+    write(reply, body)
+    return
 end
 
 function StructUtils.applyeach(::AbstractPostgresStyle, f, e::Exec)
@@ -1403,15 +1437,18 @@ function exec_batch(style::AbstractPostgresStyle, socket::BufferedConn,
     end
 end
 
-function read_bind_result(style::S, socket::BufferedConn, names::Vector{Symbol}, typeIds::Vector{Int},
-                          type_registry::Dict{Int, TypeInfo}, debug::Bool,
-                          server_parameters::Dict{String, String}) where {S <: AbstractPostgresStyle}
-    _, len = read_expected(style, socket, debug, '2'; server_parameters)
-    len == 0 || close_and_throw(socket, Error("invalid BindComplete length from server"))
-    return Exec{S}(style, socket, names, typeIds, type_registry, server_parameters, debug,
-                   Ref{Union{Nothing, String}}(nothing),
-                   Ref{Union{Nothing, Int}}(nothing),
-                   Ref{UInt8}(UInt8('I')))
+function read_bind_result(style::AbstractPostgresStyle, socket::BufferedConn, names::Vector{Symbol},
+                          typeIds::Vector{Int}, type_registry::Dict{Int, TypeInfo}, debug::Bool,
+                          server_parameters::Dict{String, String})
+    read_empty(style, socket, debug, '2', "invalid BindComplete length from server", server_parameters)
+    return Exec(style, socket, names, typeIds, type_registry, server_parameters, debug)
+end
+
+# Read a message that only acknowledges a step, and fail with `invalid` when it has a body.
+function read_empty(style::AbstractPostgresStyle, socket, debug::Bool, code::Char, invalid::String, server_parameters)
+    _, len = read_expected(style, socket, debug, code; server_parameters)
+    len == 0 || close_and_throw(socket, Error(invalid))
+    return
 end
 
 function exec(style::S, socket::BufferedConn, query::String, debug::Bool,

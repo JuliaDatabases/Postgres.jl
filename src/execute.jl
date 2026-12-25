@@ -458,6 +458,12 @@ function makeresult(e::API.Exec)
     return Result(names, types, rows, e.command_tag[], e.rows_affected[])
 end
 
+# The result as a `T`: rows for `Any`, a list for an array type, otherwise the only row.
+@inline decode(::Type{T}, e::API.Exec) where {T} =
+    T === Any ? makeresult(e) :
+    StructUtils.arraylike(T) ? StructUtils.make(T, e, e.style) :
+    only(StructUtils.make(Vector{T}, e, e.style))
+
 function read_portal_batch!(cursor::Cursor)
     conn = cursor.conn
     rows = ResultRow[]
@@ -649,7 +655,7 @@ function DBInterface.execute(stmt::Statement, params=nothing, ::Type{T}=Any; deb
             # in a finally: a failed statement still drained to ReadyForQuery
             # and its status is authoritative.
             try
-                result = T === Any ? makeresult(e) : StructUtils.arraylike(T) ? StructUtils.make(T, e, style) : only(StructUtils.make(Vector{T}, e, style))
+                result = decode(T, e)
             finally
                 stmt.conn.server_in_transaction = API.in_transaction_status(e.tx_status[])
             end
@@ -692,7 +698,7 @@ function DBInterface.execute(conn::Connection, sql::AbstractString, params=nothi
             e = exec_sql!(conn, sql_str, params, actual_debug, prepare)
             # in a finally, as in the statement-execute method above
             try
-                result = T === Any ? makeresult(e) : StructUtils.arraylike(T) ? StructUtils.make(T, e, style) : only(StructUtils.make(Vector{T}, e, style))
+                result = decode(T, e)
             finally
                 conn.server_in_transaction = API.in_transaction_status(e.tx_status[])
             end

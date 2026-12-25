@@ -284,6 +284,35 @@ finally
 end
 ```
 
+## Batches
+
+`DBInterface.execute` waits for the server's answer before the next statement can
+be sent, so ten queries wait for the network ten times. A `Postgres.Batch` sends
+its statements together and waits once.
+
+```julia
+batch = Postgres.Batch(conn)
+version = Postgres.queue!(batch, "SELECT version() AS v")
+numbers = Postgres.queue!(batch, raw"SELECT n FROM generate_series(1, $1::int) AS n", (3,))
+only(fetch(version)).v          # sends both statements and waits for both results
+[row.n for row in fetch(numbers)] # already here: [1, 2, 3]
+```
+
+`Postgres.queue!` takes the same parameters and result type as
+`DBInterface.execute`. Nothing is sent until the first `fetch` or a call to
+`Postgres.run!(batch)`, and `close(batch)` drops a batch that has not run. The
+statements run one after another in the order they were queued, so each sees what
+the ones before it wrote.
+
+A batch succeeds or fails as a whole: outside a transaction, an error undoes
+every statement in it. Inside a transaction, an error aborts that transaction.
+Every `fetch` of a failed batch throws the error. With `prepare=true` the
+statements are cached prepared statements, as in `DBInterface.execute`.
+
+The server can hold back every reply until the last statement is done, so a
+connection's `read_timeout` has to leave time for the whole batch. `COPY` cannot
+run in a batch, and closes the connection.
+
 ## SQL Scripts
 
 `DBInterface.execute` runs one statement per call. `Postgres.execute_script`
