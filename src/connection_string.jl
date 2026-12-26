@@ -16,7 +16,8 @@ Also produced by `Postgres.parse_dsn`. Supported keyword
 arguments mirror the connection keywords: `application_name`, `options`,
 `connect_timeout`, `sslmode`, `sslrootcert`, `sslcert`, `sslkey`, `sslcapath`,
 `sslservername`, `gssencmode`, `krbsrvname`, `gssdelegation`,
-`statement_timeout`, `statement_cache_maxsize`, `debug`, and `reconnect`. `numeric_overflow` accepts `:warn` (return out-of-range numeric
+`statement_timeout`, `read_timeout`, `statement_cache_maxsize`, `debug`, and
+`reconnect`. `numeric_overflow` accepts `:warn` (return out-of-range numeric
 values as text with a warning) or `:error` (throw). DSN strings use `warn` or
 `error` without the colon. `sslmode` accepts `disable`, `prefer`, `require`, or
 `verify-full`, and `gssencmode` accepts `disable`, `prefer`, or `require`, in
@@ -42,19 +43,20 @@ struct ConnectionParams
     krbsrvname::Union{String, Nothing}
     gssdelegation::Bool
     statement_timeout::Union{Int, Nothing}
+    read_timeout::Union{Int, Nothing}
     statement_cache_maxsize::Int
     debug::Bool
     reconnect::Bool
     numeric_overflow::Symbol
 end
 
-function ConnectionParams(; host::String="localhost", port::Int=5432, user::String="", password::Union{String, Nothing}=nothing, dbname::String="", application_name::Union{String, Nothing}=nothing, options::Union{String, Nothing}=nothing, connect_timeout::Union{Int, Nothing}=nothing, sslmode::Union{String, Nothing}=nothing, sslrootcert::Union{String, Nothing}=nothing, sslcert::Union{String, Nothing}=nothing, sslkey::Union{String, Nothing}=nothing, sslcapath::Union{String, Nothing}=nothing, sslservername::Union{String, Nothing}=nothing, gssencmode::Union{String, Nothing}=nothing, krbsrvname::Union{String, Nothing}=nothing, gssdelegation::Bool=false, statement_timeout::Union{Int, Nothing}=nothing, statement_cache_maxsize::Int=100, debug::Bool=false, reconnect::Bool=false, numeric_overflow::Symbol=:warn)
+function ConnectionParams(; host::String="localhost", port::Int=5432, user::String="", password::Union{String, Nothing}=nothing, dbname::String="", application_name::Union{String, Nothing}=nothing, options::Union{String, Nothing}=nothing, connect_timeout::Union{Int, Nothing}=nothing, sslmode::Union{String, Nothing}=nothing, sslrootcert::Union{String, Nothing}=nothing, sslcert::Union{String, Nothing}=nothing, sslkey::Union{String, Nothing}=nothing, sslcapath::Union{String, Nothing}=nothing, sslservername::Union{String, Nothing}=nothing, gssencmode::Union{String, Nothing}=nothing, krbsrvname::Union{String, Nothing}=nothing, gssdelegation::Bool=false, statement_timeout::Union{Int, Nothing}=nothing, read_timeout::Union{Int, Nothing}=nothing, statement_cache_maxsize::Int=100, debug::Bool=false, reconnect::Bool=false, numeric_overflow::Symbol=:warn)
     numeric_overflow in (:warn, :error) || throw(ArgumentError("numeric_overflow must be :warn or :error"))
     err = check_mode("sslmode", sslmode, SSLMODES)
     err === nothing || throw(ArgumentError(err.msg))
     err = check_mode("gssencmode", gssencmode, GSSENCMODES)
     err === nothing || throw(ArgumentError(err.msg))
-    return ConnectionParams(host, port, user, password, dbname, application_name, options, connect_timeout, sslmode, sslrootcert, sslcert, sslkey, sslcapath, sslservername, gssencmode, krbsrvname, gssdelegation, statement_timeout, statement_cache_maxsize, debug, reconnect, numeric_overflow)
+    return ConnectionParams(host, port, user, password, dbname, application_name, options, connect_timeout, sslmode, sslrootcert, sslcert, sslkey, sslcapath, sslservername, gssencmode, krbsrvname, gssdelegation, statement_timeout, read_timeout, statement_cache_maxsize, debug, reconnect, numeric_overflow)
 end
 
 function Base.show(io::IO, params::ConnectionParams)
@@ -137,7 +139,7 @@ const KNOWN_PARAMS = Set([
     "host", "port", "user", "password", "dbname", "application_name",
     "options", "connect_timeout", "sslmode", "sslrootcert", "sslcert", "sslkey",
     "sslcapath", "sslservername", "gssencmode", "krbsrvname", "gssdelegation",
-    "statement_timeout", "statement_cache_maxsize", "debug", "reconnect",
+    "statement_timeout", "read_timeout", "statement_cache_maxsize", "debug", "reconnect",
     "numeric_overflow",
 ])
 
@@ -255,6 +257,8 @@ function params_from_values(values::Dict{String, String})
     gssdelegation isa ConnectionParameterError && return gssdelegation
     statement_timeout = parse_optional_int(get(merged, "statement_timeout", nothing), "statement_timeout")
     statement_timeout isa ConnectionParameterError && return statement_timeout
+    read_timeout = parse_optional_int(get(merged, "read_timeout", nothing), "read_timeout")
+    read_timeout isa ConnectionParameterError && return read_timeout
     statement_cache_maxsize = parse_optional_int(get(merged, "statement_cache_maxsize", nothing), "statement_cache_maxsize")
     statement_cache_maxsize isa ConnectionParameterError && return statement_cache_maxsize
     debug = parse_bool_param(get(merged, "debug", nothing), false, "debug")
@@ -290,6 +294,7 @@ function params_from_values(values::Dict{String, String})
         krbsrvname=get(merged, "krbsrvname", nothing),
         gssdelegation=gssdelegation,
         statement_timeout=statement_timeout,
+        read_timeout=read_timeout,
         statement_cache_maxsize=something(statement_cache_maxsize, 100),
         debug=debug,
         numeric_overflow=Symbol(numeric_overflow),

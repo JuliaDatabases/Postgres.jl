@@ -23,6 +23,20 @@ within that one deadline. An attempt that runs out of time throws
 reconnects and to `cancel_query!`. It does not bound query execution; use
 `statement_timeout` for that on a direct or session-pooled connection.
 
+The server enforces `statement_timeout`, so a network outage can leave the
+client waiting for a reply. Set `read_timeout` in whole seconds to bound each
+wait for more reply data. The default, zero and negative values allow unlimited
+waits. Each chunk of data starts a fresh budget for the next read. With TLS or
+GSSAPI, a complete encrypted record must arrive before the driver can read its
+contents. Sending is unbounded and `wait_for_notification` has its own `timeout`.
+
+If a read times out, the driver closes the connection and raises
+`Postgres.Error` with code `08006` (connection failure). A server error already
+received takes precedence. The server may have committed a write even if the
+reply never arrived. Check its outcome before retrying. With `reconnect=true`,
+the next operation can open a new session. The driver never replays the failed
+statement.
+
 Keep a manual transaction or streaming cursor on the task that created it.
 Do not run unrelated operations on that connection until the scope ends. Use
 `ConnectionPool` to give concurrent tasks separate connections.
@@ -62,9 +76,9 @@ tested automatically.
 
 Connection-form `DBInterface.execute(conn, sql, params)` is safe through a
 transaction-mode PgBouncer endpoint. Postgres.jl sends each unnamed extended
-query as one dependent protocol segment. Explicit named prepared statements
-require PgBouncer prepared-statement tracking, such as
-`max_prepared_statements > 0`.
+query as one dependent protocol segment. Named prepared statements, from
+`DBInterface.prepare` or `DBInterface.execute(...; prepare=true)`, require
+PgBouncer prepared-statement tracking, such as `max_prepared_statements > 0`.
 
 A transaction pooler does not preserve session state between logical clients.
 Do not use connection-level `statement_timeout`, `set_statement_timeout!`,
