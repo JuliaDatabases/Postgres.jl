@@ -414,6 +414,9 @@ mutable struct RowClosure
     data::Vector{Any}
     types::Vector{Type}
     i::Int
+    # per column, the concrete type of the last value checked against `types`;
+    # shared by every row of a result or cursor batch
+    checked::Vector{Any}
 end
 
 # @nospecialize(v): parse_value's return is Any by nature (OID-driven); the value
@@ -430,8 +433,17 @@ end
         # values from a custom parser), so Tables.schema stays truthful.
         # Widening must be monotone — replacing would let a later row narrow
         # the schema back to a type earlier rows don't satisfy.
-        @inbounds if !(v isa f.types[f.i])
-            @inbounds f.types[f.i] = Union{f.types[f.i], typeof(v)}
+        # `isa` against a column type is a runtime subtype check, slow once the
+        # type is a Union; a value of the type the column last took passes it
+        # again, since widening never narrows.
+        T = typeof(v)
+        @inbounds if f.checked[f.i] !== T
+            @inbounds if !(v isa f.types[f.i])
+                @inbounds f.types[f.i] = Union{f.types[f.i], T}
+            end
+            # a value that is itself a type is the exception: `Int` and
+            # `Float64` share `DataType`, but only `Int` isa `Type{Int}`
+            @inbounds f.checked[f.i] = v isa Type ? nothing : T
         end
         @inbounds f.data[f.i] = v
     end
@@ -445,7 +457,7 @@ function makeresult(e::API.Exec)
     lookup = Dict(x => i for (i, x) in enumerate(names))
     rows = ResultRow[]
     # one closure for every row, pointed at each row's data in turn
-    closure = RowClosure(Any[], types, 1)
+    closure = RowClosure(Any[], types, 1, Any[nothing for _ in types])
     # parse_value copies text before a value leaves it, so no row keeps a
     # reference to its message's bytes and one buffer can carry them all
     StructUtils.applyeach(e.style, API.ReusedRowBuffer() do i, row
@@ -467,6 +479,7 @@ end
 function read_portal_batch!(cursor::Cursor)
     conn = cursor.conn
     rows = ResultRow[]
+    checked = Any[nothing for _ in cursor.types]
     error_msg = nothing
     consumer_error = nothing
     copy_in_statement = false
@@ -481,7 +494,7 @@ function read_portal_batch!(cursor::Cursor)
                     row = API.DataRow(API.readbody(conn.socket, len), cursor.names, cursor.typeIds, conn.type_registry)
                     try
                         data = Vector{Any}(undef, length(cursor.names))
-                        StructUtils.applyeach(conn.style, RowClosure(data, cursor.types, 1), row)
+                        StructUtils.applyeach(conn.style, RowClosure(data, cursor.types, 1, checked), row)
                         push!(rows, ResultRow(data, cursor.names, cursor.types, cursor.lookup, cursor.rowcount))
                     catch err
                         # value conversion failed; keep reading through

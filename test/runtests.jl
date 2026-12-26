@@ -1788,6 +1788,31 @@ include("trim_compile_tests.jl")
                     string_enum = only(DBInterface.execute(conn, "SELECT 'happy'::mood AS mood"))
                     @test string_enum.mood == "happy"
                     DBInterface.execute(conn, "DROP TYPE textrange CASCADE")
+
+                    # a parser returning types: values of the same `typeof`
+                    # can differ under `isa`, so the schema must still widen,
+                    # in a result and in a cursor batch alike
+                    type_conn = DBInterface.connect(Postgres.Connection,
+                        cfg.host, cfg.user, cfg.password; dbname=cfg.dbname, port=cfg.port)
+                    try
+                        Postgres.register_type!(type_conn, 25, Type{Int};
+                            parser=(s, _) -> s == "i" ? Int : Float64)
+                        type_sql = "SELECT s FROM (VALUES (1, 'i'::text), (2, 'f'::text)) vals(id, s) ORDER BY id"
+                        type_res = DBInterface.execute(type_conn, type_sql)
+                        @test Tables.schema(type_res).types == (Union{Type{Int}, DataType},)
+                        @test all(row -> row.s isa Tables.schema(type_res).types[1], type_res)
+                        @test Tables.columntable(type_res).s == [Int, Float64]
+                        # both rows in one batch; a cursor has no Tables.schema,
+                        # so check the types its rows carry
+                        type_cur = Postgres.cursor(type_conn, type_sql; fetchsize=2)
+                        type_rows = collect(type_cur)
+                        @test [row.s for row in type_rows] == [Int, Float64]
+                        @test Postgres.gettypes(type_rows[1])[1] == Union{Type{Int}, DataType}
+                        @test all(row -> row.s isa Postgres.gettypes(row)[1], type_rows)
+                        DBInterface.close!(type_cur)
+                    finally
+                        DBInterface.close!(type_conn)
+                    end
                 end
 
                 @testset "Describe Schema Isolation" begin
