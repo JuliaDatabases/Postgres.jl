@@ -10,7 +10,7 @@ const PgConnection = Connection{Statement{PostgresStyle}, PostgresStyle}
 The SQLSTATE code of a PostgreSQL error, such as `"23505"`, or `nothing` for other errors.
 Looks through a [`StatementNotRun`](@ref Postgres.StatementNotRun) to the error it wraps.
 """
-sqlstate(err)::Union{String,Nothing} = (e = _pg_cause(err)) isa API.Error ? e.code : nothing
+sqlstate(err)::Union{String,Nothing} = (e = _pg_cause(err)) isa API.Error && !isempty(e.code) ? e.code : nothing
 
 """
     Postgres.constraint_name(err) -> Union{String, Nothing}
@@ -128,7 +128,7 @@ Keywords:
   setting alone. Use `0` to disable a timeout. These apply to new sessions
   before the first statement or transaction.
 - `timestamps_as_text = false`: decode `TIMESTAMP` and `TIMESTAMPTZ` columns as `String`
-  instead of `DateTime`, for programs that parse them themselves.
+  instead of `Durations.Timestamp{Microsecond}` in untyped results.
 """
 function with_db_pool(f::F, host::String, user::String, password::String, dbname::String, port::Int = 5432;
                       persist::Bool = false, limit::Int = 100, idle_evict_seconds::Real = 300.0,
@@ -428,23 +428,30 @@ current_connection() = _get_db_connection()
     Postgres.drain!() -> Int
 
 Close a scoped pool's connections, or every live scoped pool's, and stop it handing out
-more. Returns the number closed. Runs for every pool when the process exits.
+more. Interrupts outstanding queries by closing their sockets. Returns the number
+closed. Runs for every pool when the process exits.
 """
 function drain!(dbpool::DBPool)
-    connections = PgConnection[]
-    _locked(dbpool) do
+    idle, active = _locked(dbpool) do
         dbpool.draining[] = true
-        append!(connections, first(entry) for entry in dbpool.idle)
-        append!(connections, keys(dbpool.active))
-        empty!(dbpool.idle)
+        checked_out = collect(keys(dbpool.active))
+        available = dbpool.idle
+        dbpool.idle = Tuple{PgConnection,UInt64}[]
         empty!(dbpool.active)
         notify(dbpool.condition; all = true)
-    end
-    for conn in connections
-        _close_connection!(conn)
+        return available, checked_out
     end
     lock(() -> delete!(_LIVE_POOLS, dbpool), _LIVE_POOLS_LOCK)
-    return length(connections)
+    for conn in active
+        # The borrower can hold the connection lock while waiting for a
+        # reply. Wake it via TCP and let it dispose of TLS/GSS on return.
+        transport = conn.socket.transport
+        close(transport isa Reseau.TCP.Conn ? transport : transport.tcp)
+    end
+    for (conn, _) in idle
+        _close_connection!(conn)
+    end
+    return length(idle) + length(active)
 end
 
 """
@@ -519,6 +526,19 @@ function transaction(f::F; mock::Bool = false) where {F}
     return _scoped_transaction(f, mock, "")
 end
 
+# DBInterface rolls back one level on failure. Remove extra savepoints first
+# so a pinned session cannot retain work from the failed block.
+@noinline function _unwind_nested_transactions!(conn::PgConnection, depth::Int)
+    try
+        while conn.transaction_depth > depth
+            rollback(conn)
+        end
+    catch
+        _close_connection!(conn)
+    end
+    return nothing
+end
+
 function _scoped_transaction(f::F, mock::Bool, mode::String) where {F}
     mock && return f()
     if in_transaction()
@@ -529,12 +549,15 @@ function _scoped_transaction(f::F, mock::Bool, mode::String) where {F}
         DBInterface.transaction(conn; mode) do
             safe[] = false
             depth = conn.transaction_depth
-            result = @with IN_TRANSACTION => true f()
-            # An explicit ROLLBACK or an unclosed nested transaction would let
-            # COMMIT report success without committing the block's work.
-            conn.server_in_transaction && conn.transaction_depth == depth ||
-                throw(PostgresInterfaceError("leave the scoped transaction open for Postgres to commit"))
-            return result
+            try
+                result = @with IN_TRANSACTION => true f()
+                conn.server_in_transaction && conn.transaction_depth == depth ||
+                    throw(PostgresInterfaceError("leave the scoped transaction open for Postgres to commit"))
+                return result
+            catch
+                _unwind_nested_transactions!(conn, depth)
+                rethrow()
+            end
         end
     end
 end
@@ -578,6 +601,7 @@ function savepoint(f::F, name::Union{AbstractString,Nothing} = nothing) where {F
         DBInterface.execute(conn, "RELEASE SAVEPOINT " * sp)
         return result
     catch err
+        isopen(conn) || rethrow()
         try
             DBInterface.execute(conn, "ROLLBACK TO SAVEPOINT " * sp)
             DBInterface.execute(conn, "RELEASE SAVEPOINT " * sp)
@@ -655,7 +679,13 @@ function spawn_read(f::F, ::Type{T}) where {F,T}
         return SpawnedRead{T}(nothing, f(), false)
     catch err
         err isa InterruptException && rethrow()
-        in_transaction() && sqlstate(err) !== nothing && rethrow()
+        if in_transaction()
+            sqlstate(err) !== nothing && rethrow()
+            conn = _get_db_connection()
+            # A bind error can be translated into a client exception.
+            failed = @lock conn.lock !isopen(conn.socket) || conn.socket.ready_status == UInt8('E')
+            failed && rethrow()
+        end
         return SpawnedRead{T}(nothing, err, true)
     end
 end
@@ -693,6 +723,7 @@ Base.showerror(io::IO, e::StatementNotRun) = showerror(io, e.cause)
 
 @noinline function _is_connection_error(@nospecialize(err))
     err isa Union{EOFError,Base.IOError,Reseau.TLS.TLSError} && return true
+    err isa SystemError && return err.errnum in (Base.Libc.ECONNRESET, Base.Libc.EPIPE)
     err isa API.Error || return false
     return startswith(err.code, "08") || err.code in ("57P01", "57P02", "57P03")
 end
@@ -736,7 +767,7 @@ raw column values (such as emails, phone numbers, or token digests). Pass
 @noinline function error_brief(@nospecialize(e); include_detail::Bool = false)::String
     cause = _pg_cause(e)
     s = if cause isa API.Error
-        msg = "PG " * cause.code * ": " * cause.message
+        msg = isempty(cause.code) ? "PG: " * cause.message : "PG " * cause.code * ": " * cause.message
         d = cause.detail
         include_detail && d isa String && !isempty(d) ? msg * " (" * d * ")" : msg
     elseif e isa PostgresInterfaceError
