@@ -64,6 +64,7 @@ end
         ("host=h port=abc", "port", :invalid_value),
         ("postgresql://u@h:5432/db?connect_timeout=x", "connect_timeout", :invalid_value),
         ("host=h statement_timeout=1.5", "statement_timeout", :invalid_value),
+        ("postgresql://u@h/db?read_timeout=40s", "read_timeout", :invalid_value),
         ("host=h statement_cache_maxsize=many", "statement_cache_maxsize", :invalid_value),
         ("host=h reconnect=ture", "reconnect", :invalid_value),
         ("host=h debug=maybe", "debug", :invalid_value),

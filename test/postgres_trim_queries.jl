@@ -68,6 +68,7 @@ function _postgres_trim_connect()
         application_name="postgres_trim",
         options="-c search_path=public -c timezone=UTC",
         statement_timeout=30_000,
+        read_timeout=60,
         statement_cache_maxsize=4,
     )
 end
@@ -86,9 +87,38 @@ function _check_profile(p::TrimProfile, id::Int32, name::String)::Nothing
     return nothing
 end
 
+function _check_scoped_queries(conn)::Nothing
+    Postgres.with_db_pool(conn.host, conn.user, something(conn.password, ""), conn.dbname, conn.port;
+                          limit = 2, lock_timeout_ms = 1234, read_timeout_seconds = 60) do
+        Postgres.with_query_counter() do
+            row = Postgres.read_snapshot() do
+                Postgres.savepoint() do
+                    Postgres.query(TrimId, raw"SELECT $1::integer AS profile_id", (42,))
+                end
+            end
+            _check(row !== nothing && row.profile_id == 42, "unexpected scoped row")
+            rows = fetch(Postgres.spawn_queryall(TrimId, raw"SELECT unnest($1::int[]) AS profile_id", ([1, 2],)))
+            _check(length(rows) == 2 && rows[2].profile_id == 2, "unexpected spawned rows")
+            _check(Postgres.query_count() == 2, "unexpected scoped query count")
+        end
+        Postgres.execute("SELECT 1")
+        _check(Postgres.pool_stats().in_use == 0, "scoped checkout leaked")
+        _check(Postgres.invalidate_schema!(conn.dbname).closed_idle == 1, "idle session not retired")
+    end
+    return nothing
+end
+
 function run_postgres_trim_queries()::Nothing
     conn = _postgres_trim_connect()
     try
+        # On Julia 1.12 and 1.13, inserting a ScopedValue can dispatch
+        # dynamically in Base.HashArrayMappedTries on a hash collision.
+        @static if VERSION >= v"1.14.0-beta2"
+            _check_scoped_queries(conn)
+        end
+        bindings = Postgres._normalize_params((Int32(1), nothing, Date(2026, 1, 1), ["a", "b"]))
+        _check(bindings[1] === "1" && ismissing(bindings[2]) && bindings[3] === "2026-01-01",
+               "unexpected scoped parameter encoding")
         DBInterface.execute(conn, "SET TimeZone = 'Asia/Kolkata'")
         compat = DBInterface.execute(conn, """
             SELECT 1e15::float4 AS float4_int, 1e15::float8 AS float8_int,
@@ -144,7 +174,7 @@ function run_postgres_trim_queries()::Nothing
                 "{1,2,3}", "{math,poetry}", "{\"theme\": \"dark\"}",
             ), TrimId)
         _check(first_id.profile_id == 1, "unexpected inserted id")
-        DBInterface.transaction(conn) do
+        DBInterface.transaction(conn; mode="READ WRITE") do
             DBInterface.execute(conn, insert_sql, (
                 Int32(2), "Grace", missing, DateTime(2024, 1, 3, 4, 5, 6), DateTime(2024, 2, 1), missing, true,
                 missing, "0.00", "trim_paused", UUID("87654321-4321-8765-4321-876543218765"),
@@ -162,10 +192,22 @@ function run_postgres_trim_queries()::Nothing
             DBInterface.close!(stmt)
         end
 
-        profiles = DBInterface.execute(conn, TRIM_PROFILE_SELECT * "ORDER BY profile_id", (), Vector{TrimProfile})
+        profiles = DBInterface.transaction(conn; mode="ISOLATION LEVEL REPEATABLE READ READ ONLY") do
+            sql = TRIM_PROFILE_SELECT * raw"WHERE profile_id >= $1 ORDER BY profile_id"
+            DBInterface.execute(conn, sql, (Int32(2),), Vector{TrimProfile}; prepare=true)
+            DBInterface.execute(conn, sql, (Int32(1),), Vector{TrimProfile}; prepare=true)
+        end
         _check(length(profiles) == 2, "expected two profiles")
         _check_profile(profiles[2], Int32(2), "Grace")
         _check(profiles[2].score === missing && profiles[2].deletedAt == DateTime(2024, 2, 1), "unexpected nullable fields")
+
+        batch = Postgres.Batch(conn; prepare=true)
+        batched_profile = Postgres.queue!(batch, TRIM_PROFILE_SELECT * raw"WHERE profile_id = $1", (Int32(1),), TrimProfile)
+        batched_profiles = Postgres.queue!(batch, TRIM_PROFILE_SELECT * "ORDER BY profile_id", nothing, Vector{TrimProfile})
+        batched_update = Postgres.queue!(batch, "UPDATE trim_compile_profiles SET nickname = nickname")
+        _check_profile(fetch(batched_profile), Int32(1), "Ada")
+        _check(length(fetch(batched_profiles)) == 2, "expected two batched profiles")
+        _check(Postgres.rows_affected(fetch(batched_update)) == 2, "unexpected batched rows affected")
 
         totals = DBInterface.execute(conn,
             "SELECT sum(balance)::numeric(10, 2) AS total, count(*) AS rows FROM trim_compile_profiles WHERE balance = 0",
