@@ -2,7 +2,8 @@ module Postgres
 
 using DBInterface, Dates, UUIDs, Parsers, Tables, StructUtils, JSON, ConcurrentUtilities, Reseau
 
-import Durations, DataDecimals
+import Durations, DataDecimals, Sockets
+using ScopedValues: ScopedValue, @with
 
 export DBInterface
 
@@ -68,7 +69,14 @@ Supported keyword arguments. All are also available as DSN/URI options except
   reconnect. Defaults to `PGOPTIONS` when built from a DSN.
 - `connect_timeout` (seconds): bounds each connection attempt, from the TCP
   connection through authentication and session setup, as one deadline
-- `statement_timeout` (milliseconds)
+- `statement_timeout` (milliseconds): the server cancels a statement that runs
+  longer
+- `read_timeout` (whole seconds) limits each wait for more reply data.
+  Unset or nonpositive values disable the limit. On expiry the driver closes
+  the connection and throws `Postgres.Error` with code `08006`. The server
+  may already have executed the statement. A long query can be silent until
+  it finishes, so allow time for any server timeout to reach the client
+  (for example, `statement_timeout=30000, read_timeout=40`).
 - `sslmode` (`"disable"`, `"prefer"` (default), `"require"`, `"verify-full"`),
   `sslrootcert`, `sslcert`, `sslkey`, `sslcapath`, and `sslservername`.
   Only `verify-full` verifies the server's certificate; `require` encrypts
@@ -93,7 +101,7 @@ Supported keyword arguments. All are also available as DSN/URI options except
 - `sslmode` and `gssencmode` values are case-insensitive. Any other value
   throws an `ArgumentError` when the connection is constructed, before
   connecting, with the message `Postgres.parse_dsn` gives for it.
-- `statement_cache_maxsize`: LRU backend cache size for explicit named prepared
+- `statement_cache_maxsize`: LRU backend cache size for named prepared
   statements (default 100; `0` disables)
 - `reconnect`: automatically reconnect and re-prepare statements if the
   connection is found dead (default `false`; never reconnects mid-transaction)
@@ -162,7 +170,7 @@ mutable struct Connection{T, S <: API.AbstractPostgresStyle} <: DBInterface.Conn
     # commit/rollback must not COMMIT/ROLLBACK the caller's work
     owns_base_transaction::Bool
 
-    function Connection(; host::AbstractString="", user::AbstractString=ConnectionString.default_user(), password::Union{AbstractString, Nothing}=nothing, dbname::AbstractString="", port::Integer=5432, debug::Bool=false, reconnect::Bool=false, application_name::Union{AbstractString, Nothing}=nothing, options::Union{AbstractString, Nothing}=nothing, connect_timeout::Union{Integer, Nothing}=nothing, sslmode::Union{AbstractString, Nothing}=nothing, sslrootcert::Union{AbstractString, Nothing}=nothing, sslcert::Union{AbstractString, Nothing}=nothing, sslkey::Union{AbstractString, Nothing}=nothing, sslcapath::Union{AbstractString, Nothing}=nothing, sslservername::Union{AbstractString, Nothing}=nothing, gssencmode::Union{AbstractString, Nothing}=nothing, krbsrvname::Union{AbstractString, Nothing}=nothing, gssdelegation::Bool=false, statement_timeout::Union{Integer, Nothing}=nothing, statement_cache_maxsize::Integer=100, numeric_overflow::Symbol=:warn, style::API.AbstractPostgresStyle=PostgresStyle())
+    function Connection(; host::AbstractString="", user::AbstractString=ConnectionString.default_user(), password::Union{AbstractString, Nothing}=nothing, dbname::AbstractString="", port::Integer=5432, debug::Bool=false, reconnect::Bool=false, application_name::Union{AbstractString, Nothing}=nothing, options::Union{AbstractString, Nothing}=nothing, connect_timeout::Union{Integer, Nothing}=nothing, sslmode::Union{AbstractString, Nothing}=nothing, sslrootcert::Union{AbstractString, Nothing}=nothing, sslcert::Union{AbstractString, Nothing}=nothing, sslkey::Union{AbstractString, Nothing}=nothing, sslcapath::Union{AbstractString, Nothing}=nothing, sslservername::Union{AbstractString, Nothing}=nothing, gssencmode::Union{AbstractString, Nothing}=nothing, krbsrvname::Union{AbstractString, Nothing}=nothing, gssdelegation::Bool=false, statement_timeout::Union{Integer, Nothing}=nothing, read_timeout::Union{Integer, Nothing}=nothing, statement_cache_maxsize::Integer=100, numeric_overflow::Symbol=:warn, style::API.AbstractPostgresStyle=PostgresStyle())
         numeric_overflow in (:warn, :error) || throw(ArgumentError("numeric_overflow must be :warn or :error"))
         host = String(host)
         user = String(user)
@@ -178,6 +186,7 @@ mutable struct Connection{T, S <: API.AbstractPostgresStyle} <: DBInterface.Conn
         sslkey_val = sslkey === nothing ? nothing : String(sslkey)
         sslcapath_val = sslcapath === nothing ? nothing : String(sslcapath)
         statement_timeout_val = statement_timeout === nothing ? nothing : Int(statement_timeout)
+        read_timeout_val = read_timeout === nothing ? nothing : Int(read_timeout)
         sslservername_val = sslservername === nothing ? nothing : String(sslservername)
         gssencmode_val = gssencmode === nothing ? nothing : String(gssencmode)
         krbsrvname_val = krbsrvname === nothing ? nothing : String(krbsrvname)
@@ -199,6 +208,7 @@ mutable struct Connection{T, S <: API.AbstractPostgresStyle} <: DBInterface.Conn
         err === nothing || throw(ArgumentError(err.msg))
         maxsize = max(0, Int(statement_cache_maxsize))
         socket, pid, skey, server_params = API.connect(host, port, dbname, user, password, debug, app_name, options_val, timeout, sslmode_val, sslrootcert_val, sslcert_val, sslkey_val, sslcapath_val, sslservername_val, statement_timeout_val, gssencmode_val, krbsrvname_val, gssdelegation, style)
+        socket.read_timeout_ns = API.timeout_ns(read_timeout_val)
         registry = Dict(API.DEFAULT_TYPE_REGISTRY)
         registry[1700] = API.TypeInfo(API.NumericValue, (val, registry) -> API.parse_numeric(val, numeric_overflow))
         return new{Statement{typeof(style)}, typeof(style)}(ReentrantLock(), socket, host, user, password, dbname, port, app_name, options_val, timeout, sslmode_val, sslrootcert_val, sslcert_val, sslkey_val, sslcapath_val, sslservername_val, gssencmode_val, krbsrvname_val, gssdelegation, statement_timeout_val, pid, skey, Dict{String, Statement{typeof(style)}}(), maxsize, 0, server_params, registry, false, reconnect, debug, style, false, 0, String[], 1, false, true)
@@ -316,22 +326,17 @@ function touch_statement!(conn::Connection, stmt)
     return
 end
 
+function lru_statement(conn::Connection)
+    return argmin(stmt -> stmt.last_used, values(conn.statements))
+end
+
 function evict_lru_statement!(conn::Connection)
-    isempty(conn.statements) && return
-    oldest_sql = nothing
-    oldest_stamp = typemax(Int)
-    for (sql, stmt) in conn.statements
-        if stmt.last_used < oldest_stamp
-            oldest_stamp = stmt.last_used
-            oldest_sql = sql
-        end
-    end
-    oldest_sql === nothing && return
-    stmt = pop!(conn.statements, oldest_sql)
+    stmt = lru_statement(conn)
     if !stmt.closed
         API.close_statement(conn.style, conn.socket, stmt.name, conn.debug, conn.server_parameters)
         stmt.closed = true
     end
+    delete!(conn.statements, stmt.sql)
     return
 end
 
@@ -519,33 +524,7 @@ function update_server_parameters!(conn::Connection, buf::Vector{UInt8})
     return
 end
 
-@inline function _set_read_deadline!(socket::API.BufferedConn, deadline_ns::Int64)
-    transport = socket.transport
-    if transport isa Reseau.TCP.Conn
-        Reseau.TCP.set_read_deadline!(transport, deadline_ns)
-    elseif transport isa Reseau.TLS.Conn
-        Reseau.TLS.set_read_deadline!(transport, deadline_ns)
-    else
-        API.set_read_deadline!(transport::API.GSSConn, deadline_ns)
-    end
-    return nothing
-end
-
-@inline function _clear_read_deadline!(socket::API.BufferedConn)
-    _set_read_deadline!(socket, Int64(0))
-    return nothing
-end
-
 const NOTIFICATION_POLL_INTERVAL_NS = Int64(100_000_000)
-
-# A read deadline surfaces directly as DeadlineExceededError on a plain TCP
-# connection, but the TLS layer wraps transport failures, so over TLS the same
-# expiry arrives as a TLSError carrying it as the cause.
-function _is_read_deadline_error(err)
-    err isa Reseau.IOPoll.DeadlineExceededError && return true
-    err isa Reseau.TLS.TLSError && return err.cause isa Reseau.IOPoll.DeadlineExceededError
-    return false
-end
 
 """
     Postgres.wait_for_notification(conn; timeout=nothing) -> Union{Notification, Nothing}
@@ -589,11 +568,11 @@ function wait_for_notification(conn::Connection; timeout::Union{Real, Nothing}=n
                         # TLS/GSS can diagnose truncated encrypted records.
                         transport = conn.socket.transport
                         tcp = transport isa Reseau.TCP.Conn ? transport : transport.tcp
-                        _set_read_deadline!(conn.socket, deadline_ns)
+                        API.set_read_deadline!(conn.socket, deadline_ns)
                         try
                             eof(tcp)
                         finally
-                            isopen(conn.socket) && _clear_read_deadline!(conn.socket)
+                            isopen(conn.socket) && API.set_read_deadline!(conn.socket, Int64(0))
                         end
                     end
                     continue
@@ -612,7 +591,7 @@ function wait_for_notification(conn::Connection; timeout::Union{Real, Nothing}=n
                     nothing
                 end
             catch err
-                _is_read_deadline_error(err) && continue
+                API.is_deadline_error(err) && continue
                 API.abort(conn.socket)
                 rethrow()
             end
@@ -880,6 +859,7 @@ function checkconn(conn::Connection)
         conn.in_transaction && throw(PostgresInterfaceError("postgres connection has been closed or disconnected; reconnect disabled during transaction"))
         conn.reconnect || throw(PostgresInterfaceError("postgres connection has been closed or disconnected; reconnect disabled"))
         socket, conn.pid, conn.skey, server_params = API.connect(conn.host, conn.port, conn.dbname, conn.user, conn.password, conn.debug, conn.application_name, conn.options, conn.connect_timeout, conn.sslmode, conn.sslrootcert, conn.sslcert, conn.sslkey, conn.sslcapath, conn.sslservername, conn.statement_timeout, conn.gssencmode, conn.krbsrvname, conn.gssdelegation, conn.style)
+        socket.read_timeout_ns = conn.socket.read_timeout_ns
         conn.socket = socket
         empty!(conn.statements)
         conn.in_transaction = false
@@ -896,8 +876,8 @@ function checkconn(conn::Connection)
     return
 end
 
-function DBInterface.connect(::Type{Connection}, host::AbstractString, user::AbstractString, passwd::Union{AbstractString, Nothing}; dbname::AbstractString="", port::Integer=5432, debug::Bool=false, reconnect::Bool=false, application_name::Union{AbstractString, Nothing}=nothing, options::Union{AbstractString, Nothing}=nothing, connect_timeout::Union{Integer, Nothing}=nothing, sslmode::Union{AbstractString, Nothing}=nothing, sslrootcert::Union{AbstractString, Nothing}=nothing, sslcert::Union{AbstractString, Nothing}=nothing, sslkey::Union{AbstractString, Nothing}=nothing, sslcapath::Union{AbstractString, Nothing}=nothing, sslservername::Union{AbstractString, Nothing}=nothing, gssencmode::Union{AbstractString, Nothing}=nothing, krbsrvname::Union{AbstractString, Nothing}=nothing, gssdelegation::Bool=false, statement_timeout::Union{Integer, Nothing}=nothing, statement_cache_maxsize::Integer=100, numeric_overflow::Symbol=:warn, style::API.AbstractPostgresStyle=PostgresStyle())
-    Connection(host=host, user=user, password=passwd, dbname=dbname, port=port, debug=debug, reconnect=reconnect, application_name=application_name, options=options, connect_timeout=connect_timeout, sslmode=sslmode, sslrootcert=sslrootcert, sslcert=sslcert, sslkey=sslkey, sslcapath=sslcapath, sslservername=sslservername, gssencmode=gssencmode, krbsrvname=krbsrvname, gssdelegation=gssdelegation, statement_timeout=statement_timeout, statement_cache_maxsize=statement_cache_maxsize, numeric_overflow=numeric_overflow, style=style)
+function DBInterface.connect(::Type{Connection}, host::AbstractString, user::AbstractString, passwd::Union{AbstractString, Nothing}; dbname::AbstractString="", port::Integer=5432, debug::Bool=false, reconnect::Bool=false, application_name::Union{AbstractString, Nothing}=nothing, options::Union{AbstractString, Nothing}=nothing, connect_timeout::Union{Integer, Nothing}=nothing, sslmode::Union{AbstractString, Nothing}=nothing, sslrootcert::Union{AbstractString, Nothing}=nothing, sslcert::Union{AbstractString, Nothing}=nothing, sslkey::Union{AbstractString, Nothing}=nothing, sslcapath::Union{AbstractString, Nothing}=nothing, sslservername::Union{AbstractString, Nothing}=nothing, gssencmode::Union{AbstractString, Nothing}=nothing, krbsrvname::Union{AbstractString, Nothing}=nothing, gssdelegation::Bool=false, statement_timeout::Union{Integer, Nothing}=nothing, read_timeout::Union{Integer, Nothing}=nothing, statement_cache_maxsize::Integer=100, numeric_overflow::Symbol=:warn, style::API.AbstractPostgresStyle=PostgresStyle())
+    Connection(host=host, user=user, password=passwd, dbname=dbname, port=port, debug=debug, reconnect=reconnect, application_name=application_name, options=options, connect_timeout=connect_timeout, sslmode=sslmode, sslrootcert=sslrootcert, sslcert=sslcert, sslkey=sslkey, sslcapath=sslcapath, sslservername=sslservername, gssencmode=gssencmode, krbsrvname=krbsrvname, gssdelegation=gssdelegation, statement_timeout=statement_timeout, read_timeout=read_timeout, statement_cache_maxsize=statement_cache_maxsize, numeric_overflow=numeric_overflow, style=style)
 end
 
 function DBInterface.connect(::Type{Connection}, dsn::String; debug::Union{Bool, Nothing}=nothing, reconnect::Union{Bool, Nothing}=nothing, statement_cache_maxsize::Union{Integer, Nothing}=nothing, numeric_overflow::Union{Symbol, Nothing}=nothing, style::API.AbstractPostgresStyle=PostgresStyle())
@@ -906,7 +886,7 @@ end
 
 function DBInterface.connect(::Type{Connection}, params::ConnectionParams; debug::Union{Bool, Nothing}=nothing, reconnect::Union{Bool, Nothing}=nothing, statement_cache_maxsize::Union{Integer, Nothing}=nothing, numeric_overflow::Union{Symbol, Nothing}=nothing, style::API.AbstractPostgresStyle=PostgresStyle())
     actual_maxsize = isnothing(statement_cache_maxsize) ? params.statement_cache_maxsize : statement_cache_maxsize
-    Connection(host=params.host, user=params.user, password=params.password, dbname=params.dbname, port=params.port, debug=something(debug, params.debug), reconnect=something(reconnect, params.reconnect), application_name=params.application_name, options=params.options, connect_timeout=params.connect_timeout, sslmode=params.sslmode, sslrootcert=params.sslrootcert, sslcert=params.sslcert, sslkey=params.sslkey, sslcapath=params.sslcapath, sslservername=params.sslservername, gssencmode=params.gssencmode, krbsrvname=params.krbsrvname, gssdelegation=params.gssdelegation, statement_timeout=params.statement_timeout, statement_cache_maxsize=actual_maxsize, numeric_overflow=something(numeric_overflow, params.numeric_overflow), style=style)
+    Connection(host=params.host, user=params.user, password=params.password, dbname=params.dbname, port=params.port, debug=something(debug, params.debug), reconnect=something(reconnect, params.reconnect), application_name=params.application_name, options=params.options, connect_timeout=params.connect_timeout, sslmode=params.sslmode, sslrootcert=params.sslrootcert, sslcert=params.sslcert, sslkey=params.sslkey, sslcapath=params.sslcapath, sslservername=params.sslservername, gssencmode=params.gssencmode, krbsrvname=params.krbsrvname, gssdelegation=params.gssdelegation, statement_timeout=params.statement_timeout, read_timeout=params.read_timeout, statement_cache_maxsize=actual_maxsize, numeric_overflow=something(numeric_overflow, params.numeric_overflow), style=style)
 end
 
 function DBInterface.connect(f::Function, ::Type{Connection}, args...; kwargs...)
@@ -976,8 +956,8 @@ end
 
 Base.isopen(pool::ConnectionPool) = !pool.closed[]
 
-function ConnectionPool(::Type{Connection}, host::AbstractString, user::AbstractString, passwd::Union{AbstractString, Nothing}; dbname::AbstractString="", port::Integer=5432, debug::Bool=false, reconnect::Bool=false, application_name::Union{AbstractString, Nothing}=nothing, options::Union{AbstractString, Nothing}=nothing, connect_timeout::Union{Integer, Nothing}=nothing, sslmode::Union{AbstractString, Nothing}=nothing, sslrootcert::Union{AbstractString, Nothing}=nothing, sslcert::Union{AbstractString, Nothing}=nothing, sslkey::Union{AbstractString, Nothing}=nothing, sslcapath::Union{AbstractString, Nothing}=nothing, sslservername::Union{AbstractString, Nothing}=nothing, gssencmode::Union{AbstractString, Nothing}=nothing, krbsrvname::Union{AbstractString, Nothing}=nothing, gssdelegation::Bool=false, statement_timeout::Union{Integer, Nothing}=nothing, statement_cache_maxsize::Integer=100, limit::Integer=10, numeric_overflow::Symbol=:warn, style::API.AbstractPostgresStyle=PostgresStyle())
-    connector = () -> DBInterface.connect(Connection, host, user, passwd; dbname=dbname, port=port, debug=debug, reconnect=reconnect, application_name=application_name, options=options, connect_timeout=connect_timeout, sslmode=sslmode, sslrootcert=sslrootcert, sslcert=sslcert, sslkey=sslkey, sslcapath=sslcapath, sslservername=sslservername, gssencmode=gssencmode, krbsrvname=krbsrvname, gssdelegation=gssdelegation, statement_timeout=statement_timeout, statement_cache_maxsize=statement_cache_maxsize, numeric_overflow=numeric_overflow, style=style)
+function ConnectionPool(::Type{Connection}, host::AbstractString, user::AbstractString, passwd::Union{AbstractString, Nothing}; dbname::AbstractString="", port::Integer=5432, debug::Bool=false, reconnect::Bool=false, application_name::Union{AbstractString, Nothing}=nothing, options::Union{AbstractString, Nothing}=nothing, connect_timeout::Union{Integer, Nothing}=nothing, sslmode::Union{AbstractString, Nothing}=nothing, sslrootcert::Union{AbstractString, Nothing}=nothing, sslcert::Union{AbstractString, Nothing}=nothing, sslkey::Union{AbstractString, Nothing}=nothing, sslcapath::Union{AbstractString, Nothing}=nothing, sslservername::Union{AbstractString, Nothing}=nothing, gssencmode::Union{AbstractString, Nothing}=nothing, krbsrvname::Union{AbstractString, Nothing}=nothing, gssdelegation::Bool=false, statement_timeout::Union{Integer, Nothing}=nothing, read_timeout::Union{Integer, Nothing}=nothing, statement_cache_maxsize::Integer=100, limit::Integer=10, numeric_overflow::Symbol=:warn, style::API.AbstractPostgresStyle=PostgresStyle())
+    connector = () -> DBInterface.connect(Connection, host, user, passwd; dbname=dbname, port=port, debug=debug, reconnect=reconnect, application_name=application_name, options=options, connect_timeout=connect_timeout, sslmode=sslmode, sslrootcert=sslrootcert, sslcert=sslcert, sslkey=sslkey, sslcapath=sslcapath, sslservername=sslservername, gssencmode=gssencmode, krbsrvname=krbsrvname, gssdelegation=gssdelegation, statement_timeout=statement_timeout, read_timeout=read_timeout, statement_cache_maxsize=statement_cache_maxsize, numeric_overflow=numeric_overflow, style=style)
     return ConnectionPool(connector; limit=limit)
 end
 
@@ -1128,15 +1108,11 @@ end
 Base.close(pool::ConnectionPool) = DBInterface.close!(pool)
 
 include("execute.jl")
+include("batch.jl")
 include("load.jl")
 
-# Transaction control statements run over the simple-query protocol: one
-# atomic message with a single ReadyForQuery, instead of the unnamed
-# Parse/Describe/Bind/Execute sequence whose per-step Syncs let a
-# transaction-mode pooler (pgbouncer, Neon) reassign the server connection
-# mid-sequence and drop the unnamed statement ("unnamed prepared statement
-# does not exist"). Also one network round trip instead of three. Callers
-# must hold conn.lock.
+# Send one transaction control statement using the simple-query protocol.
+# Callers must hold conn.lock.
 function execute_simple(conn::Connection, sql::String; expected_tag::Union{Nothing, String}=nothing)
     # capture the ReadyForQuery status through a Ref so a failed statement
     # (a COMMIT hitting a deferred constraint) still refreshes the tracking:
@@ -1162,17 +1138,27 @@ function new_transaction_savepoint!()
 end
 
 """
-    Postgres.start_transaction(conn)
+    Postgres.start_transaction(conn; mode="")
 
 Begin a transaction (`BEGIN`). If a transaction is already open, create a
 savepoint instead, so transactions nest. Pair with [`commit`](@ref
 Postgres.commit) or [`rollback`](@ref Postgres.rollback); prefer
 [`transaction`](@ref Postgres.transaction) or
 [`@transaction`](@ref Postgres.@transaction) for automatic handling.
+
+`mode` is trusted SQL text following `BEGIN`, such as
+`"ISOLATION LEVEL REPEATABLE READ READ ONLY"`. A semicolon in `mode` or a
+nonempty `mode` inside an open transaction throws an `ArgumentError`.
 """
-function start_transaction(conn::Connection)
+function start_transaction(conn::Connection; mode::AbstractString="")
     @lock conn.lock begin
         checkconn(conn)
+        if !isempty(mode)
+            (conn.in_transaction || conn.server_in_transaction) &&
+                throw(ArgumentError("cannot specify a mode inside an open transaction"))
+            # A simple Query can run multiple commands. Allow only BEGIN.
+            occursin(';', mode) && throw(ArgumentError("transaction mode cannot contain a semicolon"))
+        end
         if !conn.in_transaction
             if conn.server_in_transaction
                 # a transaction opened with raw SQL (execute(conn, "BEGIN"))
@@ -1184,7 +1170,7 @@ function start_transaction(conn::Connection)
                 push!(conn.transaction_savepoints, savepoint)
                 conn.owns_base_transaction = false
             else
-                execute_simple(conn, "BEGIN"; expected_tag="BEGIN")
+                execute_simple(conn, isempty(mode) ? "BEGIN" : string("BEGIN ", mode); expected_tag="BEGIN")
                 conn.owns_base_transaction = true
             end
             conn.in_transaction = true
@@ -1328,10 +1314,12 @@ function rollback_for_failed_transaction!(conn::Connection)
 end
 
 """
-    Postgres.transaction(f, conn)
+    Postgres.transaction(f, conn; mode="")
 
 Run `f(conn)` inside a transaction: committed if `f` returns normally, rolled
-back if it throws. Nested calls use savepoints. Returns `f`'s result.
+back if it throws. Nested calls use savepoints. Returns `f`'s result. `mode`
+sets the transaction's isolation level or access, as for
+[`start_transaction`](@ref Postgres.start_transaction).
 
 A transaction already opened with raw SQL (`execute(conn, "BEGIN")`) is
 treated as the enclosing level: the block nests inside it with a savepoint
@@ -1342,8 +1330,8 @@ of their transaction.
         DBInterface.execute(conn, "INSERT INTO t VALUES (1)")
     end
 """
-function transaction(f::F, conn::Connection) where {F}
-    start_transaction(conn)
+function transaction(f::F, conn::Connection; mode::AbstractString="") where {F}
+    start_transaction(conn; mode)
     try
         result = f(conn)
         commit(conn)
@@ -1354,8 +1342,8 @@ function transaction(f::F, conn::Connection) where {F}
     end
 end
 
-function DBInterface.transaction(f::F, conn::Connection) where {F}
-    start_transaction(conn)
+function DBInterface.transaction(f::F, conn::Connection; mode::AbstractString="") where {F}
+    start_transaction(conn; mode)
     try
         result = f()
         commit(conn)
@@ -1528,6 +1516,8 @@ function describe(conn::Connection, table::AbstractString; schema::String="publi
     """, (table, schema)))
 end
 
+include("scoped.jl")
+
 # the supported API surface (`public` requires Julia 1.11+; the names are
 # parsed from a string so the file still loads on 1.10)
 @static if VERSION >= v"1.11"
@@ -1537,12 +1527,18 @@ end
         "query_logging_enabled, query_logger, notice_callback, notification_callback, parse_dsn, " *
         "validate_dsn, ConnectionParameterError, " *
         "transaction, @transaction, start_transaction, commit, rollback, in_transaction, " *
-        "cursor, execute_script, copy_from, copy_to, load!, listen!, unlisten!, notify!, wait_for_notification, " *
+        "cursor, Batch, BatchResult, queue!, run!, execute_script, copy_from, copy_to, load!, listen!, unlisten!, notify!, wait_for_notification, " *
         "register_type!, register_enum!, register_composite!, register_range!, " *
         "command_tag, rows_affected, cancel_query!, escape_identifier, escape_literal, " *
         "get_cached_statements, clear_statement_cache!, set_statement_cache_maxsize!, " *
         "get_server_parameter, get_server_parameters, get_statement_timeout, set_statement_timeout!, " *
-        "acquire, release, with_connection, describe, isvalid"))
+        "acquire, release, with_connection, describe, isvalid, " *
+        "DBPool, DB_POOL, DB_CONNECTION, IN_TRANSACTION, QUERY_COUNTER, " *
+        "with_db_pool, with_db_connection, with_query_counter, query_count, " *
+        "current_pool, current_connection, pool_limit, pool_stats, drain!, invalidate_schema!, " *
+        "read_snapshot, savepoint, spawn_read, spawn_queryall, SpawnedRead, " *
+        "query, queryall, execute, sqlstate, constraint_name, error_brief, StatementNotRun, " *
+        "pg_date_string, pg_datetime_string"))
 end
 
 end
