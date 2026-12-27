@@ -192,6 +192,21 @@ rows = Tables.rowtable(DBInterface.execute(stmt, ("prepared",)))
 DBInterface.close!(stmt)
 ```
 
+For repeated SQL, `prepare=true` uses the same cache without requiring a handle.
+On a cache miss the driver prepares and executes the statement in one round
+trip, including any eviction. A hit sends only Bind, Execute and Sync.
+With `statement_cache_maxsize=0`, execution uses the usual unnamed statement.
+
+```julia
+row = only(DBInterface.execute(conn, raw"SELECT $1::int + 1 AS n", (41,); prepare=true))
+```
+
+On the first run, PostgreSQL checks the parameter count. A mismatch raises
+`Postgres.PostgresInterfaceError` and leaves an open transaction failed until
+rollback. On a cache hit the driver can reject the count before sending anything.
+The driver never retries a failed execution. If the connection drops before
+the reply arrives, a write may already have run.
+
 Bulk inserts can use `DBInterface.executemany`.
 
 ```julia
@@ -244,6 +259,66 @@ end
 
 Nested transactions use savepoints.
 
+`mode` supplies the SQL following `BEGIN`. Use a trusted constant without
+semicolons. A nonempty mode is accepted only when starting the outermost
+transaction. This example reads from a consistent snapshot.
+
+```julia
+DBInterface.transaction(conn; mode="ISOLATION LEVEL REPEATABLE READ READ ONLY") do
+    DBInterface.execute(conn, "SELECT count(*) FROM tx_demo")
+end
+```
+
+## Scoped Pools And Queries
+
+Use [`Postgres.with_db_pool`](@ref) to share a bounded pool with tasks started
+inside a block. Connections open on demand. When all slots are busy, the next
+caller waits. The pool closes when the block ends, including on an exception.
+
+```julia
+using Postgres
+
+const Item = @NamedTuple{id::String, name::String, size::Union{Int,Nothing}}
+
+Postgres.with_db_pool("127.0.0.1", "postgres", "postgres", "postgres";
+                      limit = 10, statement_timeout_ms = 30_000, lock_timeout_ms = 5_000) do
+    Postgres.transaction() do
+        Postgres.execute("CREATE TEMP TABLE items (id TEXT PRIMARY KEY, name TEXT, size INT) ON COMMIT DROP")
+        Postgres.execute("INSERT INTO items VALUES (\$1, \$2, \$3)", ("a", "Alpha", 3))
+        Postgres.savepoint("optional_step") do
+            Postgres.execute("INSERT INTO items VALUES (\$1, \$2, \$3)", ("b", "Bravo", nothing))
+        end
+        Postgres.query(Item, "SELECT id, name, size FROM items WHERE id = \$1", ("a",))
+    end
+end
+```
+
+[`Postgres.query`](@ref) returns one typed row or `nothing` and throws for multiple
+rows. [`Postgres.queryall`](@ref) returns a vector. [`Postgres.execute`](@ref)
+returns the driver's result. Pass parameters as a tuple or `Vector{Any}`. Both
+`nothing` and `missing` bind SQL NULL. A `Durations.Timestamp{Microsecond}`
+denotes a UTC instant even when the session displays another time zone.
+
+Each call borrows a session. Use [`Postgres.with_db_connection`](@ref) for work
+that must use the same session, and [`Postgres.current_connection`](@ref) for
+direct driver calls inside it. Only the borrowing task can use the scoped
+connection. Start concurrent work such as [`Postgres.spawn_queryall`](@ref)
+outside that block and fetch it before leaving the pool. Inside a checkout or
+transaction, spawned reads run synchronously.
+
+Scoped `Postgres.transaction()` calls join the enclosing scoped transaction.
+Use [`Postgres.savepoint`](@ref) to roll back part of the work, or
+[`Postgres.read_snapshot`](@ref) for consistent read-only queries.
+Session settings persist across checkouts. Use a direct or session-pooled
+connection, and use `SET LOCAL` for transaction-specific overrides.
+
+On a failed connection setup or a rejected stale prepared statement, the pool
+can try once on a fresh session. It never replays a statement after a lost
+reply or a decoding failure. Even a `SELECT` can change data. A pinned
+connection or transaction never switches sessions. After a schema migration,
+[`Postgres.invalidate_schema!`](@ref) closes idle connections and retires
+checked-out ones when they return.
+
 ## Streaming Results
 
 For larger result sets, `Postgres.cursor` fetches rows in batches.
@@ -258,6 +333,45 @@ finally
     DBInterface.close!(cur)
 end
 ```
+
+## Batches
+
+`DBInterface.execute` waits for the server's answer before the next statement can
+be sent, so ten queries wait for the network ten times. A `Postgres.Batch` sends
+its statements together, usually in one round trip. Large batches use several
+round trips within one transaction. A large parameter may also require a
+separate round trip to read the statement's description before sending the value.
+
+```julia
+batch = Postgres.Batch(conn)
+version = Postgres.queue!(batch, "SELECT version() AS v")
+numbers = Postgres.queue!(batch, raw"SELECT n FROM generate_series(1, $1::int) AS n", (3,))
+only(fetch(version)).v          # sends both statements and waits for both results
+[row.n for row in fetch(numbers)] # already here: [1, 2, 3]
+```
+
+`Postgres.queue!` takes the same parameters and result type as
+`DBInterface.execute`. Nothing is sent until the first `fetch` or a call to
+`Postgres.run!(batch)`, and `close(batch)` drops a batch that has not run. The
+statements run one after another in the order they were queued, so each sees what
+the ones before it wrote.
+
+Use statements that can run in a single transaction. Keep transaction control
+such as `BEGIN` and `COMMIT` outside the batch and run commands that require their
+own transaction separately. A server error rolls back the batch or aborts the
+enclosing transaction. Every `fetch` of a failed batch throws the same error.
+The driver never retries a batch. If the connection drops before the final
+reply, the outcome of a write may be unknown.
+
+All rows are buffered in memory. Each `fetch` decodes its own result. A conversion
+error affects only that result and does not undo writes. With `prepare=true` the
+batch reuses the connection's statement cache. Statements that do not fit run
+unnamed.
+
+The server can hold back every reply until the last statement is done, so a
+connection's `read_timeout` has to leave time for the whole batch. Streaming
+`COPY FROM STDIN` or `COPY TO STDOUT` closes the connection. Use
+`Postgres.copy_from` or `Postgres.copy_to` separately.
 
 ## SQL Scripts
 

@@ -43,9 +43,11 @@ query_logging_enabled(::AbstractPostgresStyle) = false
 
 Called after each query when
 [`query_logging_enabled`](@ref Postgres.API.query_logging_enabled) is true for
-`style`. `event` is `:execute`, `:execute_script`, `:copy_from`, or
+`style`. `event` is `:execute`, `:batch`, `:execute_script`, `:copy_from`, or
 `:copy_to`; `info` carries `sql`, `duration_ns`, `success`, the bound `params`
-(for `:execute`), and `error` when the query failed.
+(for `:execute` and `:batch`), and `error` when the query failed. A
+[`Batch`](@ref Postgres.Batch) logs each of its statements with the time that
+the whole batch took.
 
 `info.params` holds the query's parameter values, so a logger that records
 them will record whatever sensitive data those queries carry.

@@ -15,7 +15,7 @@ function notification_timeout(conn; timeout=0.02)
     end
 end
 
-function with_notification_peer(f; gss=false)
+function with_notification_peer(f; gss=false, kw...)
     peer = Channel{Any}(1)
     handler = if gss
         function (sock, _)
@@ -32,8 +32,8 @@ function with_notification_peer(f; gss=false)
         serve_idle(sock -> (put!(peer, sock); drain(sock)))
     end
     with_fake_server(handler) do port, _
-        conn = gss ? Postgres.Connection(host="127.0.0.1", port=port, user="u", dbname="db",
-            gssencmode="require", style=FakeGSSStyle()) : fake_connection(port, RecordingStyle())
+        conn = gss ? Postgres.Connection(; host="127.0.0.1", port=port, user="u", dbname="db",
+            gssencmode="require", style=FakeGSSStyle(), kw...) : fake_connection(port, RecordingStyle(); kw...)
         try
             f(conn, take!(peer))
         finally
@@ -206,7 +206,7 @@ const NotificationTransport = Union{Postgres.Reseau.TCP.Conn, Postgres.Reseau.TL
 readn(io::NotificationTransport, n) = read!(io, Vector{UInt8}(undef, n))
 send(io::NotificationTransport, bytes) = write(io, bytes)
 
-function with_notification_tls_peer(f, config)
+function with_notification_tls_peer(f, config; kw...)
     tcp = Postgres.Reseau.TCP
     tls = Postgres.Reseau.TLS
     listener = tcp.listen(tcp.loopback_addr(0))
@@ -235,8 +235,8 @@ function with_notification_tls_peer(f, config)
     end
     conn = nothing
     try
-        conn = Postgres.Connection(host="127.0.0.1", port=Int(tcp.addr(listener).port),
-            user="u", dbname="db", sslmode="require", gssencmode="disable", style=RecordingStyle())
+        conn = Postgres.Connection(; host="127.0.0.1", port=Int(tcp.addr(listener).port),
+            user="u", dbname="db", sslmode="require", gssencmode="disable", style=RecordingStyle(), kw...)
         f(conn, take!(peer))
     finally
         conn === nothing || Postgres.API.abort(conn.socket)
