@@ -116,7 +116,8 @@ function run_postgres_trim_queries()::Nothing
         @static if VERSION >= v"1.14.0-beta2"
             _check_scoped_queries(conn)
         end
-        interval = Postgres.API.parse_interval("2 days 03:00:00")
+        row = only(DBInterface.execute(conn, "SELECT interval '2 days 03:00:00' AS span"))
+        interval = Postgres.getdata(row)[1]
         _check(interval isa Dates.CompoundPeriod && length(Dates.periods(interval)) == 2 &&
                Dates.periods(interval)[1] === Day(2) && Dates.periods(interval)[2] === Hour(3),
                "unexpected interval components")

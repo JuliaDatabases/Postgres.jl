@@ -621,10 +621,6 @@ end
     return true
 end
 
-# Keep the empty constructor shared across both interval decoders. Dates
-# also compiles the general period sorting code on some Julia versions.
-@noinline _empty_interval() = Dates.CompoundPeriod()
-
 # The text the server renders with IntervalStyle=postgres (EncodeInterval in
 # PostgreSQL's datetime.c): optional "N year[s]", "N mon[s]" and "N day[s]"
 # fields in that order, then an optional [+-]h:mm:ss[.ffffff] field, all
@@ -723,7 +719,7 @@ function parse_interval_postgres(val::String)
     end
     # The server supplies the units in order. Fill the result directly to
     # avoid sorting and merging abstract Period values in the constructor.
-    cp = _empty_interval()
+    cp = Dates.CompoundPeriod()
     periods = Dates.periods(cp)
     resize!(periods, count)
     j = 0
@@ -742,7 +738,7 @@ function parse_interval_general(val::String)
     tokens = split(strip(val))
     # Accumulate directly in the result's own vector. Preserve the units
     # and their order even for input outside the fast path.
-    cp = _empty_interval()
+    cp = Dates.CompoundPeriod()
     periods = Dates.periods(cp)
     # whether any token was understood; distinguishes a real zero interval
     # ("00:00:00") from text in a style this parser can't read
