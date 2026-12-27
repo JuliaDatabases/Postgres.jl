@@ -39,8 +39,8 @@ function serve_idle(script)
     end
 end
 
-fake_connection(port, style) = Postgres.Connection(host="127.0.0.1", port=port, user="u", dbname="db",
-                                                   sslmode="disable", gssencmode="disable", style=style)
+fake_connection(port, style; kw...) = Postgres.Connection(; host="127.0.0.1", port=port, user="u", dbname="db",
+                                                          sslmode="disable", gssencmode="disable", style=style, kw...)
 
 function test_isvalid_fake_server()
 @testset "isvalid against a scripted server" begin
