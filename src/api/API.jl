@@ -1196,18 +1196,19 @@ function commandComplete(len, socket)
     isempty(buf) && throw(Error("empty CommandComplete message from server"))
     findfirst(isequal(UInt8(0)), buf) == length(buf) ||
         throw(Error("invalid CommandComplete message from server"))
-    tag, _ = cstring_at(buf, 1)
-    return tag
+    # The validated terminator is the final byte of this owned message.
+    pop!(buf)
+    return String(buf)
 end
 
 function rows_affected_from_command_tag(tag::String)
-    isempty(tag) && return nothing
-    last_token = split(tag)[end]
-    try
-        return parse(Int, last_token)
-    catch
-        return nothing
-    end
+    # Counts are optional. Inspect just the last field, including for
+    # multi-word commands and INSERT tags with an OID before the count.
+    hi = findlast(!isspace, tag)
+    hi === nothing && return nothing
+    sep = findprev(isspace, tag, hi)
+    lo = sep === nothing ? firstindex(tag) : nextind(tag, sep)
+    return tryparse(Int, SubString(tag, lo, hi))
 end
 
 # A row consumer that keeps nothing of a DataRow's bytes once it returns (every
