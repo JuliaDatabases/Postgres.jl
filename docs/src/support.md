@@ -125,10 +125,12 @@ represented as a Boolean and raise an error. Select them as text, for example
 
 ## Native Compilation
 
-JuliaC `--trim` builds work with `--trim=unsafe-warn`. Postgres.jl itself has
-no trim verifier errors on Julia 1.12 and later, but it reaches parts of
-released Julia's Base64 (SCRAM authentication) and `Dates.CompoundPeriod`
-(interval decoding) that are not trim-safe, so `--trim=safe` rejects the build.
+Julia 1.12 and 1.13 require JuliaC `--trim=unsafe-warn` for the driver workload.
+The verifier reports calls in Base64 (SCRAM authentication) and
+`Dates.CompoundPeriod` (interval decoding). Scoped pools also reach dynamic
+dispatch in Julia's `ScopedValues` storage on those versions. Use ordinary
+Julia for scoped pools there. The native test includes scoped execution from
+Julia 1.14.0-beta2 onward.
 CI compiles a workload of connections, prepared statements, transactions,
 parameters, and typed reads, and runs it against PostgreSQL with trust
 authentication. Typed reads into general unions, and reads with a custom driver

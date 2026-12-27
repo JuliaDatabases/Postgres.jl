@@ -269,6 +269,56 @@ DBInterface.transaction(conn; mode="ISOLATION LEVEL REPEATABLE READ READ ONLY") 
 end
 ```
 
+## Scoped Pools And Queries
+
+Use [`Postgres.with_db_pool`](@ref) to share a bounded pool with tasks started
+inside a block. Connections open on demand. When all slots are busy, the next
+caller waits. The pool closes when the block ends, including on an exception.
+
+```julia
+using Postgres
+
+const Item = @NamedTuple{id::String, name::String, size::Union{Int,Nothing}}
+
+Postgres.with_db_pool("127.0.0.1", "postgres", "postgres", "postgres";
+                      limit = 10, statement_timeout_ms = 30_000, lock_timeout_ms = 5_000) do
+    Postgres.transaction() do
+        Postgres.execute("CREATE TEMP TABLE items (id TEXT PRIMARY KEY, name TEXT, size INT) ON COMMIT DROP")
+        Postgres.execute("INSERT INTO items VALUES (\$1, \$2, \$3)", ("a", "Alpha", 3))
+        Postgres.savepoint("optional_step") do
+            Postgres.execute("INSERT INTO items VALUES (\$1, \$2, \$3)", ("b", "Bravo", nothing))
+        end
+        Postgres.query(Item, "SELECT id, name, size FROM items WHERE id = \$1", ("a",))
+    end
+end
+```
+
+[`Postgres.query`](@ref) returns one typed row or `nothing` and throws for multiple
+rows. [`Postgres.queryall`](@ref) returns a vector. [`Postgres.execute`](@ref)
+returns the driver's result. Pass parameters as a tuple or `Vector{Any}`. Both
+`nothing` and `missing` bind SQL NULL. A `Durations.Timestamp{Microsecond}`
+denotes a UTC instant even when the session displays another time zone.
+
+Each call borrows a session. Use [`Postgres.with_db_connection`](@ref) for work
+that must use the same session, and [`Postgres.current_connection`](@ref) for
+direct driver calls inside it. Only the borrowing task can use the scoped
+connection. Start concurrent work such as [`Postgres.spawn_queryall`](@ref)
+outside that block and fetch it before leaving the pool. Inside a checkout or
+transaction, spawned reads run synchronously.
+
+Scoped `Postgres.transaction()` calls join the enclosing scoped transaction.
+Use [`Postgres.savepoint`](@ref) to roll back part of the work, or
+[`Postgres.read_snapshot`](@ref) for consistent read-only queries.
+Session settings persist across checkouts. Use a direct or session-pooled
+connection, and use `SET LOCAL` for transaction-specific overrides.
+
+On a failed connection setup or a rejected stale prepared statement, the pool
+can try once on a fresh session. It never replays a statement after a lost
+reply or a decoding failure. Even a `SELECT` can change data. A pinned
+connection or transaction never switches sessions. After a schema migration,
+[`Postgres.invalidate_schema!`](@ref) closes idle connections and retires
+checked-out ones when they return.
+
 ## Streaming Results
 
 For larger result sets, `Postgres.cursor` fetches rows in batches.
@@ -482,39 +532,6 @@ measurement = DBInterface.execute(conn,
 
 `boolean` and `bit(1)` map to `Bool`. Read wider `bit(n)` values as `::text`;
 decoding them as `Bool` raises `Postgres.PostgresInterfaceError`.
-
-## Scoped Pools And Queries
-
-For services that prefer passing a database pool through task-local scope rather than
-threading a connection object through every function signature, `Postgres.with_db_pool`
-binds a bounded [`Postgres.DBPool`](@ref) to the current task scope using `ScopedValues`:
-
-```julia
-using Postgres
-
-const Item = @NamedTuple{id::String, name::String, size::Union{Int,Nothing}}
-
-Postgres.with_db_pool("127.0.0.1", "postgres", "postgres", "postgres";
-                      limit = 10, statement_timeout_ms = 30_000, lock_timeout_ms = 5_000) do
-    Postgres.execute("CREATE TABLE IF NOT EXISTS items (id TEXT PRIMARY KEY, name TEXT NOT NULL, size INT)")
-    Postgres.execute("INSERT INTO items VALUES (\$1, \$2, \$3)", ("a", "Alpha", 3))
-    item = Postgres.query(Item, "SELECT id, name, size FROM items WHERE id = \$1", ("a",))
-
-    Postgres.transaction() do
-        Postgres.savepoint("optional_step") do
-            Postgres.execute("INSERT INTO items VALUES (\$1, \$2, \$3)", ("b", "Bravo", nothing))
-        end
-    end
-end
-```
-
-Key helpers:
-- `Postgres.with_db_pool` / `Postgres.with_db_connection` / `Postgres.current_pool` / `Postgres.current_connection`
-- `Postgres.query`, `Postgres.queryall`, `Postgres.execute` with safe pre-execution retries and trim-safe parameter encoding
-- `Postgres.transaction()`, `Postgres.in_transaction()`, `Postgres.savepoint`, `Postgres.read_snapshot`
-- `Postgres.spawn_read` / `Postgres.spawn_queryall` for bounded overlapping reads
-- `Postgres.with_query_counter` / `Postgres.query_count`, `Postgres.pool_stats`, `Postgres.drain!`, `Postgres.invalidate_schema!`
-- `Postgres.sqlstate`, `Postgres.constraint_name`, `Postgres.error_brief`
 
 ### Values Without A Julia Representation
 

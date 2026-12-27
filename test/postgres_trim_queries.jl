@@ -87,9 +87,38 @@ function _check_profile(p::TrimProfile, id::Int32, name::String)::Nothing
     return nothing
 end
 
+function _check_scoped_queries(conn)::Nothing
+    Postgres.with_db_pool(conn.host, conn.user, something(conn.password, ""), conn.dbname, conn.port;
+                          limit = 2, lock_timeout_ms = 1234, read_timeout_seconds = 60) do
+        Postgres.with_query_counter() do
+            row = Postgres.read_snapshot() do
+                Postgres.savepoint() do
+                    Postgres.query(TrimId, raw"SELECT $1::integer AS profile_id", (42,))
+                end
+            end
+            _check(row !== nothing && row.profile_id == 42, "unexpected scoped row")
+            rows = fetch(Postgres.spawn_queryall(TrimId, raw"SELECT unnest($1::int[]) AS profile_id", ([1, 2],)))
+            _check(length(rows) == 2 && rows[2].profile_id == 2, "unexpected spawned rows")
+            _check(Postgres.query_count() == 2, "unexpected scoped query count")
+        end
+        Postgres.execute("SELECT 1")
+        _check(Postgres.pool_stats().in_use == 0, "scoped checkout leaked")
+        _check(Postgres.invalidate_schema!(conn.dbname).closed_idle == 1, "idle session not retired")
+    end
+    return nothing
+end
+
 function run_postgres_trim_queries()::Nothing
     conn = _postgres_trim_connect()
     try
+        # On Julia 1.12 and 1.13, inserting a ScopedValue can dispatch
+        # dynamically in Base.HashArrayMappedTries on a hash collision.
+        @static if VERSION >= v"1.14.0-beta2"
+            _check_scoped_queries(conn)
+        end
+        bindings = Postgres._normalize_params((Int32(1), nothing, Date(2026, 1, 1), ["a", "b"]))
+        _check(bindings[1] === "1" && ismissing(bindings[2]) && bindings[3] === "2026-01-01",
+               "unexpected scoped parameter encoding")
         DBInterface.execute(conn, "SET TimeZone = 'Asia/Kolkata'")
         compat = DBInterface.execute(conn, """
             SELECT 1e15::float4 AS float4_int, 1e15::float8 AS float8_int,
