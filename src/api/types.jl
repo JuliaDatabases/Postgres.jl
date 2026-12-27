@@ -717,10 +717,8 @@ function parse_interval_postgres(val::String)
         milliseconds != 0 && return Dates.Millisecond(milliseconds)
         return Dates.Microsecond(microseconds)
     end
-    # Fill an empty CompoundPeriod in place instead of passing the units to its
-    # constructor. The constructor sorts and merges its periods through calls on
-    # abstract `Period` values, which a `--trim=safe` build cannot resolve, and
-    # these units are already unique, in descending order, with zeros omitted.
+    # The server supplies the units in order. Fill the result directly to
+    # avoid sorting and merging abstract Period values in the constructor.
     cp = Dates.CompoundPeriod()
     periods = Dates.periods(cp)
     resize!(periods, count)
@@ -738,7 +736,10 @@ end
 
 function parse_interval_general(val::String)
     tokens = split(strip(val))
-    periods = Dates.Period[]
+    # Accumulate directly in the result's own vector. Preserve the units
+    # and their order even for input outside the fast path.
+    cp = Dates.CompoundPeriod()
+    periods = Dates.periods(cp)
     # whether any token was understood; distinguishes a real zero interval
     # ("00:00:00") from text in a style this parser can't read
     recognized = false
@@ -788,11 +789,6 @@ function parse_interval_general(val::String)
         return Dates.Millisecond(0)
     end
     length(periods) == 1 && return only(periods)
-    # As in `parse_interval_postgres`, fill an empty CompoundPeriod in place
-    # rather than canonicalize through its constructor: PostgreSQL emits unique
-    # units in descending order with zeros omitted.
-    cp = Dates.CompoundPeriod()
-    append!(Dates.periods(cp), periods)
     return cp
 end
 
