@@ -201,12 +201,20 @@ function test_scoped_database(cfg)
     @testset "Scoped Postgres (database)" begin
         with_test_pool(; limit = 4) do
             Postgres.execute("DROP TABLE IF EXISTS postgres_scoped_items")
-            Postgres.execute("""
+            created = Postgres.execute("""
                 CREATE TABLE postgres_scoped_items (
                     id TEXT PRIMARY KEY, name TEXT NOT NULL, size INT, added_at TIMESTAMPTZ NOT NULL DEFAULT now())""")
             Item = @NamedTuple{id::String, name::String, size::Union{Int,Nothing}}
 
             try
+                @testset "scoped command tags" begin
+                    @test Postgres.command_tag(created) == "CREATE TABLE"
+                    @test Postgres.rows_affected(created) === nothing
+                    empty_update = Postgres.execute("UPDATE postgres_scoped_items SET size = 1 WHERE false")
+                    @test Postgres.command_tag(empty_update) == "UPDATE 0"
+                    @test Postgres.rows_affected(empty_update) === 0
+                end
+
                 @testset "typed queries" begin
                     Postgres.execute("INSERT INTO postgres_scoped_items (id, name, size) VALUES (\$1, \$2, \$3)", ("a", "Alpha", 3))
                     Postgres.execute("INSERT INTO postgres_scoped_items (id, name, size) VALUES (\$1, \$2, \$3)", ("b", "Bravo", nothing))

@@ -824,6 +824,7 @@ include("scoped_tests.jl")
             @test Postgres.API.rows_affected_from_command_tag("INSERT 0 42") === 42
             @test Postgres.API.rows_affected_from_command_tag("UPDATE $(typemax(Int))") === typemax(Int)
             @test Postgres.API.rows_affected_from_command_tag("  DELETE\t12  ") === 12
+            @test Postgres.API.rows_affected_from_command_tag("SELECT\u20039\u00a0") === 9
         end
         let socket = IOBuffer()
             write(socket, UInt8('D'))
