@@ -116,6 +116,11 @@ function run_postgres_trim_queries()::Nothing
         @static if VERSION >= v"1.14.0-beta2"
             _check_scoped_queries(conn)
         end
+        row = only(DBInterface.execute(conn, "SELECT interval '2 days 03:00:00' AS span"))
+        interval = Postgres.getdata(row)[1]
+        _check(interval isa Dates.CompoundPeriod && length(Dates.periods(interval)) == 2 &&
+               Dates.periods(interval)[1] === Day(2) && Dates.periods(interval)[2] === Hour(3),
+               "unexpected interval components")
         bindings = Postgres._normalize_params((Int32(1), nothing, Date(2026, 1, 1), ["a", "b"]))
         _check(bindings[1] === "1" && ismissing(bindings[2]) && bindings[3] === "2026-01-01",
                "unexpected scoped parameter encoding")
