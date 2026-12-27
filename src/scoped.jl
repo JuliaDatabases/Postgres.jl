@@ -526,6 +526,19 @@ function transaction(f::F; mock::Bool = false) where {F}
     return _scoped_transaction(f, mock, "")
 end
 
+# DBInterface rolls back one level on failure. Remove extra savepoints first
+# so a pinned session cannot retain work from the failed block.
+@noinline function _unwind_nested_transactions!(conn::PgConnection, depth::Int)
+    try
+        while conn.transaction_depth > depth
+            rollback(conn)
+        end
+    catch
+        _close_connection!(conn)
+    end
+    return nothing
+end
+
 function _scoped_transaction(f::F, mock::Bool, mode::String) where {F}
     mock && return f()
     if in_transaction()
@@ -542,16 +555,7 @@ function _scoped_transaction(f::F, mock::Bool, mode::String) where {F}
                     throw(PostgresInterfaceError("leave the scoped transaction open for Postgres to commit"))
                 return result
             catch
-                # DBInterface rolls back one level. Unwind any extra savepoints
-                # first so a pinned connection cannot retain this block's work.
-                while conn.transaction_depth > depth
-                    try
-                        rollback(conn)
-                    catch
-                        _close_connection!(conn)
-                        break
-                    end
-                end
+                _unwind_nested_transactions!(conn, depth)
                 rethrow()
             end
         end
