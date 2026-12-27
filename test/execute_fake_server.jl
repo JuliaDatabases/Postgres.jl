@@ -29,8 +29,77 @@ rows_replies(cols, rows; complete=true) = vcat(pgmsg('1', UInt8[]), pgmsg('t', U
 execute_connection(port; reconnect=false) = Postgres.Connection(host="127.0.0.1", port=port, user="u", dbname="db",
                                                                sslmode="disable", gssencmode="disable", reconnect=reconnect)
 
+function consume_rows(f, conn)
+    Base.@lock conn.lock begin
+        ex = Postgres.exec_sql!(conn, "SELECT", nothing, false, false)
+        StructUtils.applyeach(conn.style, f, ex)
+    end
+end
+
 function test_execute_fake_server()
 @testset "execute against a scripted server" begin
+    @testset "consumer failures drain to ReadyForQuery" begin
+        rows = rows_replies([("v", 23)], [("1",), ("2",)])
+        part = rows_replies([("v", 23)], [("1",), ("2",)]; complete=false)
+        failure = error_response("ERROR", "22012", "division by zero")
+        with_fake_server(serve_idle(sock -> begin
+            read_unnamed_segment(sock)
+            send(sock, rows)
+            read_unnamed_segment(sock)
+            send(sock, vcat(part, failure, pgmsg('Z', [UInt8('I')])))
+            read_unnamed_segment(sock)
+            send(sock, rows)
+            read_unnamed_segment(sock)
+            send(sock, vcat(part, failure))
+            close(sock)
+        end)) do port, accepted
+            conn = execute_connection(port)
+            function fail_on_first_row()
+                seen = Int[]
+                try
+                    consume_rows(conn) do i, row
+                        push!(seen, i)
+                        # A thrown value can itself be nothing.
+                        throw(nothing)
+                    end
+                    return :no_exception
+                catch err
+                    return err
+                finally
+                    @test seen == [1]
+                end
+            end
+            @test fail_on_first_row() === nothing
+            @test isopen(conn)
+            # A server error takes precedence over the conversion failure.
+            err = fail_on_first_row()
+            @test err isa Postgres.API.Error && err.code == "22012"
+            @test [r.v for r in DBInterface.execute(conn, "SELECT")] == [1, 2]
+            # Without a final ReadyForQuery, keep the server error and close.
+            err = fail_on_first_row()
+            @test err isa Postgres.API.Error && err.code == "22012"
+            @test !isopen(conn)
+        end
+    end
+
+    @testset "an incomplete row never reaches the consumer" begin
+        partial = rows_replies([("v", 23)], [("12",)]; complete=false)
+        for reuse in (false, true)
+            with_fake_server(serve_idle(sock -> begin
+                read_unnamed_segment(sock)
+                send(sock, partial[1:end-1])
+            end)) do port, accepted
+                conn = execute_connection(port)
+                seen = Int[]
+                callback = (i, row) -> push!(seen, i)
+                consumer = reuse ? Postgres.API.ReusedRowBuffer(callback) : callback
+                @test_throws EOFError consume_rows(consumer, conn)
+                @test isempty(seen)
+                @test !isopen(conn)
+            end
+        end
+    end
+
     @testset "protocol reads take buffered input" begin
         big = fill(0x2a, 20_000) # larger than the read-ahead buffer
         with_fake_server((sock, n) -> begin
