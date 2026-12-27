@@ -121,6 +121,9 @@ function test_scoped_unit()
 
         @testset "retry policy" begin
             @test Postgres._is_connection_error(EOFError())
+            @test Postgres._is_connection_error(SystemError("read", Base.Libc.ECONNRESET))
+            @test Postgres._is_connection_error(SystemError("write", Base.Libc.EPIPE))
+            @test !Postgres._is_connection_error(SystemError("open", Base.Libc.ENOENT))
             @test !Postgres._is_connection_error(InterruptException())
             @test !Postgres._is_connection_error(ErrorException("Broken pipe"))
             @test Postgres._is_connection_error(backend_killed)
@@ -148,9 +151,40 @@ function test_scoped_unit()
             @test_throws ArgumentError Postgres.savepoint(() -> 1)
             @test Postgres.error_brief(KeyError(:x)) == "KeyError: key not found"
             @test sprint(showerror, Postgres.StatementNotRun(EOFError())) == sprint(showerror, EOFError())
+            timeout = Postgres.Error("connection timed out")
+            @test Postgres.sqlstate(timeout) === nothing
+            @test Postgres.error_brief(timeout) == "PG: connection timed out"
             @test Postgres.sqlstate(unique_violation) == "23505"
             @test Postgres.sqlstate(ErrorException("x")) === nothing
             @test Postgres.sqlstate(Postgres.StatementNotRun(_scoped_pg_error("42P01", "relation \"nope\" does not exist"))) == "42P01"
+        end
+
+        @testset "drain wakes a busy checkout" begin
+            started = Channel{TCPSocket}(1)
+            with_fake_server(serve_idle(sock -> begin
+                read_unnamed_segment(sock)
+                put!(started, sock)
+                drain(sock)
+            end)) do port, accepted
+                Postgres.with_db_pool("127.0.0.1", "u", "p", "db", port; time_zone = nothing) do
+                    pool = Postgres.current_pool()
+                    query = @async connect_err(() -> Postgres.execute("SELECT 1"))
+                    @test timedwait(() -> isready(started) || istaskdone(query), 10) == :ok
+                    @test isready(started)
+                    isready(started) || return
+                    sock = take!(started)
+                    shutdown = @async Postgres.drain!(pool)
+                    try
+                        @test timedwait(() -> istaskdone(shutdown) && istaskdone(query), 5) == :ok
+                    finally
+                        close(sock)
+                    end
+                    @test fetch(shutdown) == 1
+                    @test fetch(query) isa Exception
+                    @test Postgres.pool_stats().in_use == 0
+                    @test accepted[] == 1
+                end
+            end
         end
 
         @testset "spawned reads" begin
@@ -219,6 +253,15 @@ function test_scoped_database(cfg)
                     @test length(fetch(Postgres.spawn_queryall(Item, "SELECT id, name, size FROM postgres_scoped_items ORDER BY id"))) == 2
                 end
 
+                @testset "reuse a scoped statement after a conversion error" begin
+                    sql = raw"SELECT i AS x, 'row' AS s FROM generate_series(1, $1::int) i"
+                    Postgres.with_db_connection() do
+                        @test_throws InexactError Postgres.queryall(Int8Row, sql, (200,))
+                        @test Postgres.query(@NamedTuple{x::Int, s::String}, sql, (1,)) == (x=1, s="row")
+                        @test only(Postgres.execute(sql, (1,))).x == 1
+                    end
+                end
+
                 @testset "omitted and empty statement parameters" begin
                     Row = @NamedTuple{n::Int}
                     Postgres.with_db_connection() do
@@ -251,8 +294,21 @@ function test_scoped_database(cfg)
                     @test_throws Postgres.PostgresInterfaceError Postgres.transaction() do
                         Postgres.execute("ROLLBACK")
                     end
-                    @test_throws Postgres.PostgresInterfaceError Postgres.transaction() do
-                        Postgres.start_transaction(Postgres.current_connection())
+                    for fail in (false, true)
+                        Postgres.with_db_connection() do
+                            conn = Postgres.current_connection()
+                            err = connect_err() do
+                                Postgres.transaction() do
+                                    Postgres.start_transaction(conn)
+                                    Postgres.start_transaction(conn)
+                                    fail && error("body failed")
+                                end
+                            end
+                            @test fail ? err == ErrorException("body failed") : err isa Postgres.PostgresInterfaceError
+                            @test !Postgres.in_transaction(conn)
+                            @test !conn.server_in_transaction
+                            @test isopen(conn)
+                        end
                     end
                     @test Postgres.pool_stats().in_use == 0
                     err = try
@@ -273,6 +329,12 @@ function test_scoped_database(cfg)
                         e
                     end
                     @test Postgres.sqlstate(err) == "22P02"
+                    # A parameter mismatch on a cache miss aborts the transaction
+                    # even though the driver translates it to an interface error.
+                    @test_throws Postgres.PostgresInterfaceError Postgres.transaction() do
+                        Postgres.spawn_read(() -> Postgres.query(@NamedTuple{n::Int}, raw"SELECT $1::int + 99 AS n"), N)
+                        Postgres.execute("SELECT 1")
+                    end
                     Postgres.transaction() do
                         read = Postgres.spawn_read(() -> throw(ArgumentError("bad id")), Int)
                         @test Postgres.query(@NamedTuple{n::Int}, "SELECT 1 AS n").n == 1
@@ -452,6 +514,15 @@ function test_scoped_database(cfg)
                     @test Postgres.query(Item, "SELECT id, name, size FROM postgres_scoped_items WHERE id = 'sp_inner'") === nothing
                     @test Postgres.query(Item, "SELECT id, name, size FROM postgres_scoped_items WHERE id = 'sp_nested'").size == 4
 
+                    disconnected = connect_err() do
+                        Postgres.transaction() do
+                            Postgres.savepoint() do
+                                Postgres.execute("SELECT pg_terminate_backend(pg_backend_pid())")
+                            end
+                        end
+                    end
+                    @test Postgres.sqlstate(disconnected) == "57P01"
+
                     rows = Postgres.queryall(@NamedTuple{t::Union{String,Nothing}, b::Bool, n::Union{Int,Nothing}, d::Date},
                         """
                         SELECT t, b, n, d
@@ -484,6 +555,7 @@ function test_scoped_database(cfg)
                     @test Postgres.query_count() == 0
                     @test Postgres.query(@NamedTuple{zone::String}, "SELECT current_setting('TimeZone') AS zone").zone == "UTC"
                     @test Postgres.query(@NamedTuple{at::DateTime}, "SELECT added_at AS at FROM postgres_scoped_items WHERE id = 'a'").at isa DateTime
+                    @test only(Postgres.execute("SELECT TIMESTAMPTZ '2026-01-02 03:04:05Z' AS at")).at isa Durations.Timestamp{Microsecond}
                     @test Postgres.pool_stats().in_pool >= 1
                 end
             finally
