@@ -6,6 +6,16 @@ struct _ScopedRejectsRow
     _ScopedRejectsRow(id::String) = throw(ArgumentError("prepared statement does not exist"))
 end
 
+struct _ScopedEOFRow
+    id::Int
+    _ScopedEOFRow(id::Int) = throw(EOFError())
+end
+
+struct _ScopedNestedErrorRow
+    id::Int
+    _ScopedNestedErrorRow(id::Int) = throw(Postgres.StatementNotRun(EOFError()))
+end
+
 struct _ScopedEmptyInsideRow
     id::String
     _ScopedEmptyInsideRow(id::String) = (only(String[]); new(id))
@@ -14,11 +24,6 @@ end
 _scoped_pg_error(code, message) = Postgres.API.Error("FATAL", code, message, (nothing for _ = 1:14)...)
 
 function test_scoped_unit()
-    conn_reset = ErrorException("tls read failed: unexpected TLS failure [SystemError: read: Connection reset by peer]")
-    conn_timeout = ErrorException("tls read failed: unexpected TLS failure [SystemError: read: Operation timed out]")
-    auth_failed = ErrorException("password authentication failed for user \"app\"")
-    stale_stmt = Postgres.API.Error("ERROR", "08P01",
-        "bind message supplies 1 parameters, but prepared statement \"s1\" requires 2", (nothing for _ = 1:14)...)
     backend_killed = _scoped_pg_error("57P01", "terminating connection due to administrator command")
     conn_failure = _scoped_pg_error("08006", "connection failure")
     unique_violation = _scoped_pg_error("23505", "duplicate key value violates unique constraint")
@@ -31,7 +36,7 @@ function test_scoped_unit()
             @test Postgres._normalize_params((DateTime(2026, 7, 19, 12, 34, 56, 7),)) == ["2026-07-19T12:34:56.007"]
             micro(us) = Durations.Timestamp{Microsecond}(2026, 7, 19, 12, 34, 56) + Microsecond(us)
             @test Postgres._normalize_params((micro(0), micro(7_000), micro(7_008))) ==
-                ["2026-07-19T12:34:56", "2026-07-19T12:34:56.007", "2026-07-19T12:34:56.007008"]
+                ["2026-07-19T12:34:56Z", "2026-07-19T12:34:56.007Z", "2026-07-19T12:34:56.007008Z"]
             @test Postgres._normalize_params(([1, 2, 3],)) == ["{1, 2, 3}"]
             @test Postgres._normalize_params((Bool[true, false],)) == ["{true,false}"]
             @test Postgres._normalize_params((Union{Bool,Nothing}[true, nothing, false],)) == ["{true,NULL,false}"]
@@ -48,18 +53,20 @@ function test_scoped_unit()
             @test Postgres._normalize_params((Union{DateTime,Nothing}[nothing, DateTime(2026, 7, 19, 12, 34, 56, 7)],)) ==
                 ["{NULL,2026-07-19T12:34:56.007}"]
             @test Postgres._normalize_params(([micro(0), micro(7_008)],)) ==
-                ["{2026-07-19T12:34:56,2026-07-19T12:34:56.007008}"]
+                ["{2026-07-19T12:34:56Z,2026-07-19T12:34:56.007008Z}"]
             @test Postgres._normalize_params((Union{Durations.Timestamp{Microsecond},Nothing}[micro(7_000), nothing],)) ==
-                ["{2026-07-19T12:34:56.007,NULL}"]
+                ["{2026-07-19T12:34:56.007Z,NULL}"]
             @test Postgres._normalize_params((Union{Float64,Missing}[], Union{Int32,Missing}[missing, 7],
                 Union{Bool,Missing}[false, missing], Union{Durations.Timestamp{Microsecond},Missing}[missing, micro(1)])) ==
-                ["{}", "{NULL,7}", "{false,NULL}", "{NULL,2026-07-19T12:34:56.000001}"]
+                ["{}", "{NULL,7}", "{false,NULL}", "{NULL,2026-07-19T12:34:56.000001Z}"]
             @test Postgres.pg_date_string(Date(2026, 7, 19)) == "2026-07-19"
             @test Postgres.pg_datetime_string(micro(7_008)) == "2026-07-19T12:34:56.007008"
             @test isequal(Postgres._normalize_params((nothing, missing, true)), [missing, missing, "true"])
             @test Postgres._normalize_params(ntuple(identity, 26)) == string.(1:26)
             @test Postgres._normalize_params(Any["a", 1]) == ["a", "1"]
             @test Postgres._normalize_params(()) == Union{String,Missing}[]
+            @test Postgres._normalize_params(nothing) == Union{String,Missing}[]
+            @test Base.return_types(Postgres._normalize_params, (Any,)) == [Vector{Union{String,Missing}}]
             @test_throws ArgumentError Postgres._normalize_params((:symbol,))
             @test Postgres._normalize_params(ntuple(identity, 40)) == string.(1:40)
         end
@@ -102,6 +109,8 @@ function test_scoped_unit()
             for bad in ((; limit = 0), (; idle_evict_seconds = -1), (; statement_cache_maxsize = 0),
                         (; time_zone = "UTC'; DROP TABLE users; --"),
                         (; statement_timeout_ms = -1), (; lock_timeout_ms = -1),
+                        (; connect_timeout_seconds = -1), (; read_timeout_seconds = -1),
+                        (; statement_timeout_ms = Int(typemax(Int32)) + 1),
                         (; idle_in_transaction_session_timeout_ms = -1))
                 @test_throws ArgumentError Postgres.with_db_pool(() -> nothing, "localhost", "user", "password", "database"; bad...)
             end
@@ -111,43 +120,16 @@ function test_scoped_unit()
         end
 
         @testset "retry policy" begin
-            @test Postgres._is_connection_error(conn_reset)
-            @test Postgres._is_connection_error(conn_timeout)
             @test Postgres._is_connection_error(EOFError())
-            @test Postgres._is_connection_error(ErrorException("Broken pipe"))
-            @test !Postgres._is_connection_error(auth_failed)
-            @test !Postgres._is_connection_error(ErrorException("duplicate key value"))
+            @test !Postgres._is_connection_error(InterruptException())
+            @test !Postgres._is_connection_error(ErrorException("Broken pipe"))
             @test Postgres._is_connection_error(backend_killed)
             @test Postgres._is_connection_error(conn_failure)
             @test !Postgres._is_connection_error(unique_violation)
-
-            @test Postgres._is_select("SELECT * FROM users")
-            @test Postgres._is_select("\n  select 1")
-            @test !Postgres._is_select("INSERT INTO users VALUES (1) RETURNING *")
-            @test !Postgres._is_select("UPDATE users SET x = 1")
-            @test !Postgres._is_select("WITH x AS (SELECT 1) UPDATE users SET y = 1")
-
-            @test Postgres._should_retry(Postgres.StatementNotRun(conn_reset), "INSERT INTO t VALUES (1)")
-            @test Postgres._should_retry(Postgres.StatementNotRun(conn_timeout), "SELECT 1")
-            @test !Postgres._should_retry(Postgres.StatementNotRun(auth_failed), "SELECT 1")
-            @test Postgres._should_retry(conn_reset, "SELECT * FROM users WHERE id = \$1")
-            @test !Postgres._should_retry(conn_reset, "INSERT INTO payments VALUES (\$1)")
-            @test !Postgres._should_retry(EOFError(), "UPDATE registrations SET status = 'confirmed'")
-            @test !Postgres._should_retry(conn_timeout, "UPDATE registrations SET status = 'confirmed'")
-            @test Postgres._should_retry(stale_stmt, "INSERT INTO t VALUES (1)")
-            @test Postgres._should_retry(_scoped_pg_error("26000", "prepared statement \"s3\" does not exist"), "INSERT INTO t VALUES (1)")
-            @test Postgres._should_retry(stale_row_shape, "UPDATE events SET name = 'new'")
-            @test !Postgres._should_retry(_scoped_pg_error("0A000", "feature not supported"), "SELECT 1")
-            @test Postgres._should_retry(backend_killed, "SELECT * FROM users")
-            @test !Postgres._should_retry(backend_killed, "UPDATE users SET x = 1")
-            decode_failure = TypeError(:typeassert, "", String, nothing)
-            @test Postgres._should_retry(decode_failure, "SELECT * FROM users")
-            @test !Postgres._should_retry(decode_failure, "INSERT INTO t VALUES (1) RETURNING *")
-            @test !Postgres._should_retry(ArgumentError("prepared statement does not exist"), "INSERT INTO t VALUES (1)")
-            @test !Postgres._should_retry(ErrorException("bind message supplies 1 parameters"), "INSERT INTO t VALUES (1)")
-            @test !Postgres._should_retry(ErrorException("duplicate key value"), "SELECT 1")
-            @test !Postgres._should_retry(auth_failed, "SELECT 1")
-            @test !Postgres._should_retry(unique_violation, "SELECT 1")
+            @test Postgres._rejected_binding(stale_row_shape)
+            @test Postgres._rejected_binding(_scoped_pg_error("26000", "missing"))
+            @test !Postgres._rejected_binding(_scoped_pg_error("0A000", "feature not supported"))
+            @test !Postgres._rejected_binding(_scoped_pg_error("P0001", "prepared statement does not exist"))
         end
 
         @testset "errors" begin
@@ -165,7 +147,7 @@ function test_scoped_unit()
                 "PG 23505: duplicate key value violates unique constraint (Key (email)=(secret@example.com) already exists.)"
             @test_throws ArgumentError Postgres.savepoint(() -> 1)
             @test Postgres.error_brief(KeyError(:x)) == "KeyError: key not found"
-            @test occursin("Connection reset by peer", sprint(showerror, Postgres.StatementNotRun(conn_reset)))
+            @test sprint(showerror, Postgres.StatementNotRun(EOFError())) == sprint(showerror, EOFError())
             @test Postgres.sqlstate(unique_violation) == "23505"
             @test Postgres.sqlstate(ErrorException("x")) === nothing
             @test Postgres.sqlstate(Postgres.StatementNotRun(_scoped_pg_error("42P01", "relation \"nope\" does not exist"))) == "42P01"
@@ -178,11 +160,16 @@ function test_scoped_unit()
                 release = Channel{Nothing}(2)
                 held = [Postgres.spawn_read(() -> (take!(release); 1), Int) for _ in 1:2]
                 third = Postgres.spawn_read(() -> 3, Int)
-                @test istaskdone(third.task)
+                @test third.task === nothing
                 @test !any(read -> istaskdone(read.task), held)
                 failed = Postgres.spawn_read(() -> throw(ArgumentError("bad id")), Int)
-                @test istaskdone(failed.task)
+                @test failed.task === nothing
                 @test_throws ArgumentError("bad id") fetch(failed)
+                Postgres.with_db_pool("localhost", "user", "password", "other"; limit = 2) do
+                    other = Postgres.spawn_read(() -> 9, Int)
+                    @test other.task !== nothing
+                    @test fetch(other) == 9
+                end
                 foreach(_ -> put!(release, nothing), 1:2)
                 @test sum(fetch, held) + fetch(third) == 5
             end
@@ -193,6 +180,15 @@ function test_scoped_unit()
                 read = Postgres.spawn_read(() -> (sleep(0.05); 1), Int)
                 @test !istaskdone(read.task)
                 @test fetch(read) == 1
+                started = Channel{Nothing}(1)
+                cancelled = Postgres.spawn_read(Int) do
+                    put!(started, nothing)
+                    wait()
+                end
+                take!(started)
+                schedule(cancelled.task, InterruptException(); error = true)
+                @test_throws InterruptException fetch(cancelled)
+                @test isempty(Postgres.current_pool().readers)
             end
         end
     end
@@ -223,6 +219,18 @@ function test_scoped_database(cfg)
                     @test length(fetch(Postgres.spawn_queryall(Item, "SELECT id, name, size FROM postgres_scoped_items ORDER BY id"))) == 2
                 end
 
+                @testset "omitted and empty statement parameters" begin
+                    Row = @NamedTuple{n::Int}
+                    Postgres.with_db_connection() do
+                        @test Postgres.query(Row, "SELECT 1 AS n").n == 1
+                        @test Postgres.queryall(Row, "SELECT 1 AS n", ()) == [(n = 1,)]
+                        @test Postgres.query(Row, raw"SELECT $1::int AS n", (2,)).n == 2
+                        @test_throws Postgres.PostgresInterfaceError Postgres.query(Row, raw"SELECT $1::int AS n")
+                        @test Postgres.query(Row, "SELECT 1 AS n", nothing).n == 1
+                        @test Postgres.query(Row, raw"SELECT $1::int AS n", (3,)).n == 3
+                    end
+                end
+
                 @testset "transactions" begin
                     @test_throws ErrorException Postgres.transaction() do
                         Postgres.execute("INSERT INTO postgres_scoped_items (id, name) VALUES ('c', 'Charlie')")
@@ -240,6 +248,13 @@ function test_scoped_database(cfg)
                     end
                     @test count == 3
                     @test !Postgres.in_transaction()
+                    @test_throws Postgres.PostgresInterfaceError Postgres.transaction() do
+                        Postgres.execute("ROLLBACK")
+                    end
+                    @test_throws Postgres.PostgresInterfaceError Postgres.transaction() do
+                        Postgres.start_transaction(Postgres.current_connection())
+                    end
+                    @test Postgres.pool_stats().in_use == 0
                     err = try
                         Postgres.execute("INSERT INTO postgres_scoped_items (id, name) VALUES ('a', 'Again')")
                     catch e
@@ -268,6 +283,7 @@ function test_scoped_database(cfg)
                 @testset "one row or none" begin
                     @test_throws ArgumentError Postgres.query(@NamedTuple{n::Int}, "SELECT n FROM generate_series(1, 2) n")
                     @test_throws ArgumentError Postgres.query(Any, "SELECT n FROM generate_series(1, 2) n")
+                    @test_throws ArgumentError Postgres.queryall(Any, "SELECT 1")
                     err = try
                         Postgres.query(@NamedTuple{n::Int}, "SELECT n FROM postgres_scoped_missing")
                     catch e
@@ -283,6 +299,52 @@ function test_scoped_database(cfg)
                         "INSERT INTO postgres_scoped_items (id, name) VALUES (md5(random()::text), 'Romeo') RETURNING id")
                     @test Postgres.query(@NamedTuple{n::Int},
                         "SELECT count(*)::int AS n FROM postgres_scoped_items WHERE name = 'Romeo'").n == 1
+                end
+
+                @testset "side effects survive a lost result exactly once" begin
+                    Postgres.execute("CREATE SEQUENCE postgres_scoped_calls")
+                    try
+                        last_call() = Postgres.query(@NamedTuple{n::Int},
+                            "SELECT last_value AS n FROM postgres_scoped_calls").n
+                        sql = "SELECT nextval('postgres_scoped_calls') AS id"
+                        @test_throws EOFError Postgres.query(_ScopedEOFRow, sql)
+                        @test last_call() == 1
+                        @test_throws Postgres.StatementNotRun Postgres.queryall(_ScopedNestedErrorRow, sql)
+                        @test last_call() == 2
+                        # An error from Execute can have the SQLSTATE of a missing binding.
+                        err = try
+                            Postgres.execute(raw"""
+                                DO $$ BEGIN
+                                    PERFORM nextval('postgres_scoped_calls');
+                                    RAISE EXCEPTION 'missing' USING ERRCODE = '26000';
+                                END $$""")
+                        catch e
+                            e
+                        end
+                        @test err isa Postgres.Error
+                        @test Postgres.sqlstate(err) == "26000"
+                        @test last_call() == 3
+                        @test_throws EOFError Postgres.transaction() do
+                            Postgres.execute(sql)
+                            throw(EOFError())
+                        end
+                        @test last_call() == 4
+                        # Disconnect while running a SELECT with an observable effect.
+                        Postgres.with_query_counter() do
+                            failure = try
+                                Postgres.execute("""
+                                    SELECT pg_terminate_backend(pg_backend_pid())
+                                    WHERE nextval('postgres_scoped_calls') > 0""")
+                            catch e
+                                e
+                            end
+                            @test Postgres.sqlstate(failure) == "57P01"
+                            @test Postgres.query_count() == 1
+                        end
+                        @test last_call() == 5
+                    finally
+                        Postgres.execute("DROP SEQUENCE postgres_scoped_calls")
+                    end
                 end
 
                 @testset "stray transaction eviction" begin
@@ -314,7 +376,17 @@ function test_scoped_database(cfg)
                         @test Postgres.query(@NamedTuple{n::Int}, "SELECT 7 AS n").n == 7
                         Postgres.execute("DEALLOCATE ALL")
                     end
-                    @test Postgres.query(@NamedTuple{n::Int}, "SELECT 7 AS n").n == 7
+                    Postgres.with_query_counter() do
+                        @test Postgres.query(@NamedTuple{n::Int}, "SELECT 7 AS n").n == 7
+                        @test Postgres.query_count() == 2
+                    end
+                    Postgres.with_db_connection() do
+                        Postgres.execute("DEALLOCATE ALL")
+                        Postgres.with_query_counter() do
+                            @test_throws Postgres.StatementNotRun Postgres.query(@NamedTuple{n::Int}, "SELECT 7 AS n")
+                            @test Postgres.query_count() == 1
+                        end
+                    end
                 end
 
                 @testset "snapshots and one session" begin
@@ -426,6 +498,10 @@ function test_scoped_database(cfg)
             @test Postgres.query(@NamedTuple{zone::String}, "SELECT current_setting('TimeZone') AS zone").zone == "America/Denver"
             @test Postgres.query(@NamedTuple{at::String}, "SELECT TIMESTAMPTZ '2026-01-02 03:04:05Z' AS at").at ==
                 "2026-01-01 20:04:05-07"
+            instant = Durations.Timestamp{Microsecond}(2026, 1, 2, 3, 4, 5) + Microsecond(123)
+            @test Postgres.query(@NamedTuple{ok::Bool}, raw"""
+                SELECT $1::timestamptz = timestamptz '2026-01-02 03:04:05.000123Z'
+                       AND ($2::timestamptz[])[1] = $1::timestamptz AS ok""", (instant, [instant])).ok
             @test Postgres.query(@NamedTuple{name::String}, "SELECT current_setting('application_name') AS name").name ==
                 "postgres-scoped-test"
             @test Postgres.query(@NamedTuple{s::String, l::String, i::String}, """
@@ -433,6 +509,138 @@ function test_scoped_database(cfg)
                        current_setting('lock_timeout') AS l,
                        current_setting('idle_in_transaction_session_timeout') AS i
                 """) == (s = "12345ms", l = "2345ms", i = "34567ms")
+        end
+
+        @testset "pool lifetime and waiting tasks" begin
+            with_test_pool(; limit = 1, prefer_ipv4 = true, connect_timeout_seconds = 10,
+                           read_timeout_seconds = 30) do
+                pool = Postgres.current_pool()
+                conn = Postgres.with_db_connection(Postgres.current_connection)
+                @test conn.connect_timeout == 10
+                @test conn.socket.read_timeout_ns == 30_000_000_000
+                @test Postgres.with_db_connection(Postgres.current_connection) === conn
+                replacement = Postgres.with_db_connection(Postgres.current_connection; forcenew = true)
+                @test !isopen(conn)
+                @test isopen(replacement)
+                Postgres.with_db_connection() do
+                    close(Postgres.current_connection())
+                end
+                @test Postgres.pool_stats() == (limit = 1, in_use = 0, in_pool = 0)
+
+                # The same physical connection can be on loan again by the time
+                # a child wakes up. Inheriting scope cannot extend a checkout.
+                resume = Channel{Nothing}(1)
+                child = Postgres.transaction() do
+                    owner = current_task()
+                    @test fetch(Postgres.spawn_read(current_task, Task)) === owner
+                    @async begin
+                        take!(resume)
+                        try
+                            Postgres.execute("SELECT 1")
+                        catch e
+                            e
+                        end
+                    end
+                end
+                Postgres.with_db_connection() do
+                    put!(resume, nothing)
+                    @test fetch(child) isa ArgumentError
+                    @test Postgres.pool_stats().in_use == 1
+                    @test Postgres.invalidate_schema!(cfg.dbname).retiring_active == 1
+                end
+                @test Postgres.pool_stats().in_pool == 0
+
+                # A cancelled waiter must not strand another waiter or take a slot.
+                held = Postgres._acquire_connection(pool)
+                waiter() = try
+                    Postgres.with_db_connection(Postgres.current_connection)
+                catch err
+                    err
+                end
+                first_waiter = @async waiter()
+                second_waiter = @async waiter()
+                yield()
+                @test !istaskdone(first_waiter) && !istaskdone(second_waiter)
+                schedule(first_waiter, InterruptException(); error = true)
+                @test fetch(first_waiter) isa InterruptException
+                Postgres._finish_checkout!(pool, held)
+                @test timedwait(() -> istaskdone(second_waiter), 5) == :ok
+                istaskdone(second_waiter) && @test fetch(second_waiter) === held
+                @test Postgres.pool_stats() == (limit = 1, in_use = 0, in_pool = 1)
+
+                held = Postgres._acquire_connection(pool)
+                waiting = [@async waiter() for _ in 1:3]
+                yield()
+                @test !any(istaskdone, waiting)
+                @test Postgres.drain!(pool) == 1
+                Postgres._finish_checkout!(pool, held)
+                @test !isopen(held)
+                @test timedwait(() -> all(istaskdone, waiting), 5) == :ok
+                @test all(t -> istaskdone(t) && fetch(t) isa ErrorException, waiting)
+                @test Postgres.pool_stats() == (limit = 1, in_use = 0, in_pool = 0)
+                @test Postgres.drain!(pool) == 0
+                @test_throws ErrorException Postgres.with_db_connection(() -> nothing)
+            end
+
+            with_test_pool(; limit = 2) do
+                ready = Channel{Nothing}(2)
+                release = Channel{Nothing}(2)
+                hold() = Postgres.with_db_connection() do
+                    put!(ready, nothing)
+                    take!(release)
+                    Postgres.current_connection()
+                end
+                held = [Threads.@spawn hold() for _ in 1:2]
+                take!(ready)
+                take!(ready)
+                @test Postgres.pool_stats() == (limit = 2, in_use = 2, in_pool = 0)
+                waiting = @async Postgres.with_db_connection(Postgres.current_connection)
+                yield()
+                @test !istaskdone(waiting)
+                put!(release, nothing)
+                put!(release, nothing)
+                sessions = fetch.(held)
+                @test sessions[1] !== sessions[2]
+                @test fetch(waiting) in sessions
+                @test Postgres.pool_stats() == (limit = 2, in_use = 0, in_pool = 2)
+                @test Postgres.invalidate_schema!(cfg.dbname).closed_idle == 2
+                @test all(!isopen, sessions)
+            end
+
+            with_test_pool(; limit = 1, idle_evict_seconds = 0.001) do
+                previous = Postgres.with_db_connection(Postgres.current_connection)
+                sleep(0.01)
+                @test Postgres.with_db_connection(Postgres.current_connection) !== previous
+                @test !isopen(previous)
+            end
+
+            with_test_pool(; limit = 1, time_zone = "Invalid/Zone") do
+                for _ in 1:2
+                    @test_throws Postgres.StatementNotRun Postgres.with_db_connection(() -> error("ran"))
+                    @test Postgres.pool_stats() == (limit = 1, in_use = 0, in_pool = 0)
+                end
+            end
+        end
+
+        @testset "timeouts before BEGIN and after ROLLBACK" begin
+            with_test_pool(; limit = 1, lock_timeout_ms = 1234, idle_in_transaction_session_timeout_ms = 0) do
+                settings() = Postgres.query(@NamedTuple{l::String, i::String}, """
+                    SELECT current_setting('lock_timeout') AS l,
+                           current_setting('idle_in_transaction_session_timeout') AS i""")
+                expected = (l = "1234ms", i = "0")
+                @test_throws ErrorException Postgres.transaction() do
+                    @test settings() == expected
+                    Postgres.execute("SET LOCAL lock_timeout = 2345")
+                    @test settings().l == "2345ms"
+                    error("rollback")
+                end
+                @test settings() == expected
+                @test Postgres.with_db_connection(settings; forcenew = true) == expected
+                @test Postgres.read_snapshot() do
+                    @test settings() == expected
+                    Postgres.query(@NamedTuple{r::String}, "SELECT current_setting('transaction_read_only') AS r").r
+                end == "on"
+            end
         end
 
         @testset "pool scoping, held-connection errors, and schema invalidation" begin
@@ -447,16 +655,14 @@ function test_scoped_database(cfg)
             end
 
             with_test_pool() do
-                pool = Postgres.current_pool()
                 err = Postgres.with_db_connection() do
                     pid = Postgres.query(@NamedTuple{pid::Int}, "SELECT pg_backend_pid() AS pid").pid
-                    killer = Postgres._acquire_connection(pool; forcenew = true)
-                    try
+                    DBInterface.connect(Postgres.Connection, cfg.host, cfg.user, cfg.password;
+                                        dbname = cfg.dbname, port = cfg.port) do killer
                         DBInterface.execute(killer, "SELECT pg_terminate_backend($pid)")
-                    finally
-                        Postgres._release_connection!(pool, killer)
+                        @test timedwait(() -> only(DBInterface.execute(killer,
+                            "SELECT count(*) AS n FROM pg_stat_activity WHERE pid = $pid")).n == 0, 10) == :ok
                     end
-                    sleep(0.5)
                     try
                         Postgres.transaction(() -> nothing)
                         nothing
