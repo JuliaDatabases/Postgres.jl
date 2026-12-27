@@ -814,6 +814,18 @@ include("scoped_tests.jl")
         @test Postgres.API.commandComplete(7, IOBuffer(UInt8[codeunits("SELECT\0")...])) == "SELECT"
         @test_throws Postgres.API.Error Postgres.API.commandComplete(0, IOBuffer())
         @test_throws Postgres.API.Error Postgres.API.commandComplete(4, IOBuffer(UInt8['O', 'K', 0x00, 0x00]))
+        @test Postgres.API.commandComplete(11, IOBuffer("INSERT 0 2\0")) == "INSERT 0 2"
+        @test_throws Postgres.API.Error Postgres.API.commandComplete(3, IOBuffer("END"))
+        @testset "row counts from command tags" begin
+            for tag in ("", "   ", "BEGIN", "CREATE TABLE", "UPDATE 1x", "UPDATE $(typemax(Int))0")
+                @test Postgres.API.rows_affected_from_command_tag(tag) === nothing
+            end
+            @test Postgres.API.rows_affected_from_command_tag("SELECT 0") === 0
+            @test Postgres.API.rows_affected_from_command_tag("INSERT 0 42") === 42
+            @test Postgres.API.rows_affected_from_command_tag("UPDATE $(typemax(Int))") === typemax(Int)
+            @test Postgres.API.rows_affected_from_command_tag("  DELETE\t12  ") === 12
+            @test Postgres.API.rows_affected_from_command_tag("SELECT\u20039\u00a0") === 9
+        end
         let socket = IOBuffer()
             write(socket, UInt8('D'))
             write(socket, hton(Postgres.API.MAX_PREAUTH_MESSAGE_LEN + Int32(5)))
@@ -911,6 +923,13 @@ include("scoped_tests.jl")
 
         @test Postgres.API.parse_interval("1 year 2 mons 3 days 04:05:06.789") == Dates.CompoundPeriod(Dates.Year(1), Dates.Month(2), Dates.Day(3), Dates.Hour(4), Dates.Minute(5), Dates.Second(6), Dates.Millisecond(789))
         @test Postgres.API.parse_interval("-04:05:06.789") == Dates.CompoundPeriod(Dates.Hour(-4), Dates.Minute(-5), Dates.Second(-6), Dates.Millisecond(-789))
+        # Both decoders build a fresh, independently owned list of units.
+        for decode in (Postgres.API.parse_interval_postgres, Postgres.API.parse_interval_general)
+            first_value = decode("2 days 03:00:00")
+            second_value = decode("2 days 03:00:00")
+            @test Dates.periods(first_value) !== Dates.periods(second_value)
+            @test Dates.periods(first_value) == Dates.Period[Dates.Day(2), Dates.Hour(3)]
+        end
         # a genuine zero interval renders as "00:00:00" in the postgres style
         @test Postgres.API.parse_interval("00:00:00") == Dates.Millisecond(0)
         # text in an IntervalStyle this parser can't read (a mid-session SET
@@ -1420,6 +1439,18 @@ include("scoped_tests.jl")
                     res = Tables.rowtable(DBInterface.execute(stmt, (1,)))
                     @test res[1].val == 1
                     @test all(ismissing, stmt.params)
+
+                    # The same statement can be decoded into different row types.
+                    # A conversion failure must drain it before the next execution.
+                    series = DBInterface.prepare(conn, raw"SELECT i AS x, 'row' AS s FROM generate_series(1, $1::int) i")
+                    @test_throws InexactError DBInterface.execute(series, (200,), Vector{Int8Row})
+                    @test all(ismissing, series.params)
+                    wide = DBInterface.execute(series, (200,), Vector{@NamedTuple{x::Int, s::String}})
+                    @test length(wide) == 200
+                    @test last(wide) == (x=200, s="row")
+                    @test only(DBInterface.execute(series, (1,), Vector{Int8Row})).x === Int8(1)
+                    @test all(ismissing, series.params)
+                    DBInterface.close!(series)
 
                     failing_stmt = DBInterface.prepare(conn, raw"SELECT 10 / $1::int AS val")
                     @test_throws Postgres.API.Error DBInterface.execute(failing_stmt, (0,))

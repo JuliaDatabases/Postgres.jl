@@ -507,9 +507,9 @@ function read_portal_batch!(cursor::Cursor)
                         StructUtils.applyeach(conn.style, RowClosure(data, cursor.types, 1, checked), row)
                         push!(rows, ResultRow(data, cursor.names, cursor.types, cursor.lookup, cursor.rowcount))
                     catch err
-                        # value conversion failed; keep reading through
-                        # ReadyForQuery so the connection stays usable
-                        consumer_error = err
+                        # Drain through ReadyForQuery before rethrowing.
+                        # A custom parser can throw nothing.
+                        consumer_error = Some{Any}(err)
                     end
                 else
                     API.skipbytes!(conn.socket, len)
@@ -570,7 +570,7 @@ function read_portal_batch!(cursor::Cursor)
         throw(PostgresInterfaceError("COPY ... TO STDOUT is not supported via cursor; use Postgres.copy_to"))
     end
     error_msg === nothing || throw(error_msg)
-    consumer_error === nothing || throw(consumer_error)
+    consumer_error === nothing || throw(something(consumer_error))
     cursor.buffer = rows
     cursor.index = 1
     cursor.done = done

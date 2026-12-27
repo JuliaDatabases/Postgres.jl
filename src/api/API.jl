@@ -1196,18 +1196,19 @@ function commandComplete(len, socket)
     isempty(buf) && throw(Error("empty CommandComplete message from server"))
     findfirst(isequal(UInt8(0)), buf) == length(buf) ||
         throw(Error("invalid CommandComplete message from server"))
-    tag, _ = cstring_at(buf, 1)
-    return tag
+    # The validated terminator is the final byte of this owned message.
+    pop!(buf)
+    return String(buf)
 end
 
 function rows_affected_from_command_tag(tag::String)
-    isempty(tag) && return nothing
-    last_token = split(tag)[end]
-    try
-        return parse(Int, last_token)
-    catch
-        return nothing
-    end
+    # Counts are optional. Inspect just the last field, including for
+    # multi-word commands and INSERT tags with an OID before the count.
+    hi = findlast(!isspace, tag)
+    hi === nothing && return nothing
+    sep = findprev(isspace, tag, hi)
+    lo = sep === nothing ? firstindex(tag) : nextind(tag, sep)
+    return tryparse(Int, SubString(tag, lo, hi))
 end
 
 # A row consumer that keeps nothing of a DataRow's bytes once it returns (every
@@ -1220,12 +1221,13 @@ end
 ReusedRowBuffer(f) = ReusedRowBuffer(f, UInt8[])
 (r::ReusedRowBuffer)(i, row) = r.f(i, row)
 
-readrow!(f, socket, len) = read(socket, len)
+rowbuffer(f) = nothing
+rowbuffer(r::ReusedRowBuffer) = r.buf
 
-# as `read(socket, len)`: the bytes that arrived, short only at EOF
-function readrow!(r::ReusedRowBuffer, socket, len)
-    # emptied first, so growing it copies none of the previous row's bytes
-    buf = resize!(empty!(r.buf), len)
+# Typed consumers may retain the bytes. Only the untyped decoder reuses a buffer.
+readrow!(::Nothing, socket, len) = read(socket, len)
+function readrow!(buf::Vector{UInt8}, socket, len)
+    resize!(empty!(buf), len)
     return resize!(buf, readbytes!(socket, buf, len))
 end
 
@@ -1250,6 +1252,82 @@ function read_reply(style::AbstractPostgresStyle, socket, debug::Bool, server_pa
     end
 end
 
+# Share protocol handling across row consumers. The loop tracks COPY
+# responses until ReadyForQuery so it can drain before reporting misuse.
+@noinline function handle_result_message!(e::Exec{S, BufferedConn}, mt::UInt8, len) where {S}
+    socket = e.source
+    if mt == UInt8('Z')
+        e.tx_status[] = read_ready_status(socket, len)
+    elseif mt == UInt8('C')
+        tag = commandComplete(len, socket)
+        e.command_tag[] = tag
+        e.rows_affected[] = rows_affected_from_command_tag(tag)
+    elseif mt == UInt8('S')
+        parameterStatus!(e.server_parameters, len, socket)
+    elseif mt == UInt8('A') || mt == UInt8('N')
+        dispatch_async!(e.style, socket, mt, len)
+    elseif mt == UInt8('G')
+        # COPY FROM STDIN ignores the Sync sent with Bind/Execute. A new
+        # Sync after CopyFail lets the server return to ReadyForQuery.
+        skipbytes!(socket, len)
+        writemessages(socket, e.debug, ('f', "COPY FROM STDIN is not supported via execute"), ('S',))
+    elseif mt in (UInt8('T'), UInt8('n'), UInt8('I'), UInt8('H'), UInt8('d'), UInt8('c'))
+        # RowDescription, NoData, EmptyQueryResponse and the COPY OUT stream.
+        skipbytes!(socket, len)
+    else
+        throw(Error("unexpected message type '$(Char(mt))' from server; connection protocol state is corrupted"))
+    end
+    return
+end
+
+# Preserve the server error and COPY mode while delivering rows or draining
+# after a conversion failure. These belong to the statement, not to a row.
+mutable struct ResultState
+    server_error::Union{Nothing, Error}
+    copy_in::Bool
+    copy_out::Bool
+end
+
+# Only the consumer needs to specialize on the result type. Return one
+# message body at a time, or nothing once we reach ReadyForQuery.
+@noinline function read_result!(e::Exec, buf, state::ResultState, drain::Bool)
+    while true
+        mt, len = readheader(e.source, e.debug)
+        if mt == UInt8('D')
+            if !drain
+                raw = readrow!(buf, e.source, len)
+                length(raw) == len || throw(EOFError())
+                return raw
+            end
+            skipbytes!(e.source, len)
+        elseif mt == UInt8('E')
+            state.server_error = errorResponse(len, e.source, e.debug)
+        else
+            handle_result_message!(e, mt, len)
+            mt == UInt8('Z') && return nothing
+            state.copy_in |= mt == UInt8('G')
+            state.copy_out |= mt == UInt8('H')
+        end
+    end
+end
+
+@noinline function drain_result!(e::Exec, state::ResultState)
+    try
+        read_result!(e, nothing, state, true)
+    catch
+        abort_result!(e, state)
+    end
+    finish_result(state)
+end
+
+@noinline function abort_result!(e::Exec, state::ResultState)
+    # A transport, protocol or notification callback failure can leave the
+    # stream at an unknown position. Surface any earlier server error.
+    abort(e.source)
+    state.server_error === nothing || throw(state.server_error)
+    rethrow()
+end
+
 function StructUtils.applyeach(::AbstractPostgresStyle, f, e::Exec)
     if e.source isa BufferedReply
         for (i, buf) in enumerate(e.source.rows)
@@ -1260,98 +1338,41 @@ function StructUtils.applyeach(::AbstractPostgresStyle, f, e::Exec)
         e.rows_affected[] = tag === nothing ? nothing : rows_affected_from_command_tag(tag)
         return
     end
-    socket = e.source
+    state = ResultState(nothing, false, false)
+    buf = rowbuffer(f)
     nrows = 0
-    server_error = nothing
-    consumer_error = nothing
-    copy_in_statement = false
-    copy_out_statement = false
+    # One exception handler covers the full result. Only a failure inside
+    # the row callback leaves us at a known message boundary.
+    consuming = false
     try
         while true
-            mt, len = readheader(socket, e.debug)
-            if mt == UInt8('E')
-                # error; keep reading until ready-for-query, thrown below
-                server_error = errorResponse(len, socket, e.debug)
-            elseif mt == UInt8('Z')
-                e.tx_status[] = read_ready_status(socket, len)
-                break
-            elseif mt == UInt8('D')
-                nrows += 1
-                if consumer_error === nothing
-                    row = DataRow(readrow!(f, socket, len), e.names, e.typeIds, e.type_registry)
-                    try
-                        f(nrows, row)
-                    catch err
-                        # the consumer failed mid-result (value conversion,
-                        # etc.); keep reading through ReadyForQuery so the
-                        # connection stays usable, then rethrow below
-                        consumer_error = err
-                    end
-                else
-                    skipbytes!(socket, len)
-                end
-            elseif mt == UInt8('C')
-                # command complete
-                tag = commandComplete(len, socket)
-                e.command_tag[] = tag
-                e.rows_affected[] = rows_affected_from_command_tag(tag)
-            elseif mt == UInt8('S')
-                parameterStatus!(e.server_parameters, len, socket)
-            elseif mt == UInt8('T') || mt == UInt8('n') || mt == UInt8('I')
-                # row description / no data / empty query response
-                skipbytes!(socket, len)
-            elseif mt == UInt8('G')
-                # CopyInResponse: the statement was a COPY ... FROM STDIN, which
-                # execute doesn't support. Abort the copy with CopyFail so the
-                # server returns to ready and the connection stays usable; a
-                # clear client error is thrown below. A fresh Sync must follow:
-                # the one sent with Bind/Execute was ignored during copy-in
-                # mode, and the aborted extended-query sequence only reaches
-                # ReadyForQuery once a Sync arrives after the error.
-                skipbytes!(socket, len)
-                copy_in_statement = true
-                writemessages(socket, e.debug, ('f', "COPY FROM STDIN is not supported via execute"), ('S',))
-            elseif mt == UInt8('H') || mt == UInt8('d') || mt == UInt8('c')
-                # CopyOutResponse/CopyData/CopyDone: drain the copy-out stream
-                # through ReadyForQuery; a clear client error is thrown below
-                mt == UInt8('H') && (copy_out_statement = true)
-                skipbytes!(socket, len)
-            elseif mt == UInt8('A')
-                # notification response
-                notification = notificationResponse(len, socket)
-                notification_callback(e.style, notification)
-            elseif mt == UInt8('N')
-                # notice response
-                notice = noticeResponse(len, socket)
-                notice_callback(e.style, notice)
-            else
-                throw(Error("unexpected message type '$(Char(mt))' from server; connection protocol state is corrupted"))
-            end
+            raw = read_result!(e, buf, state, false)
+            raw === nothing && break
+            nrows += 1
+            row = DataRow(raw, e.names, e.typeIds, e.type_registry)
+            consuming = true
+            f(nrows, row)
+            consuming = false
         end
     catch
-        # we bailed mid-stream (connection died, desynchronized stream, or a
-        # callback threw): the stream position is unknowable, so the
-        # connection must never be reused
-        close(socket)
-        # if the server sent an ErrorResponse before the connection died
-        # (e.g. the backend was terminated), surface it over the raw IO error
-        server_error === nothing || throw(server_error)
+        consuming || abort_result!(e, state)
+        # Drain first. A server error encountered during the drain takes
+        # precedence. Otherwise preserve the original callback exception.
+        drain_result!(e, state)
         rethrow()
     end
+    finish_result(state)
+end
+
+@noinline function finish_result(state::ResultState)
     # COPY misuse throws a clear client error; the stream was drained above,
     # so the connection stays usable. For copy-in the server error is just the
     # CopyFail artifact, so the client error wins; for copy-out a server error
     # is a genuine mid-stream failure (e.g. inside COPY (SELECT ...) TO
     # STDOUT) and is more informative than the misuse error.
-    copy_in_statement && throw(PostgresInterfaceError("COPY ... FROM STDIN is not supported via execute; use Postgres.copy_from"))
-    if copy_out_statement
-        server_error === nothing || throw(server_error)
-        throw(PostgresInterfaceError("COPY ... TO STDOUT is not supported via execute; use Postgres.copy_to"))
-    end
-    # server errors take precedence; otherwise surface a consumer error that
-    # aborted materialization (the stream was still drained above)
-    server_error === nothing || throw(server_error)
-    consumer_error === nothing || throw(consumer_error)
+    state.copy_in && throw(PostgresInterfaceError("COPY ... FROM STDIN is not supported via execute; use Postgres.copy_from"))
+    state.server_error === nothing || throw(state.server_error)
+    state.copy_out && throw(PostgresInterfaceError("COPY ... TO STDOUT is not supported via execute; use Postgres.copy_to"))
     return
 end
 

@@ -147,11 +147,12 @@ function test_result_ownership(conn, cfg)
         fconn = connect(; reconnect=true)
         try
             DBInterface.execute(fconn, "DROP TYPE IF EXISTS ownership_mood")
-            DBInterface.execute(fconn, "CREATE TYPE ownership_mood AS ENUM ('ok', 'bad', 'stop')")
+            DBInterface.execute(fconn, "CREATE TYPE ownership_mood AS ENUM ('ok', 'bad', 'stop', 'fail')")
             oid = only(DBInterface.execute(fconn, "SELECT 'ownership_mood'::regtype::oid::int AS o")).o
             Postgres.register_type!(fconn, oid, String; parser=(text, registry) ->
                 text == "bad" ? throw(ArgumentError("bad mood")) :
-                text == "stop" ? throw(InterruptException()) : text)
+                text == "stop" ? throw(InterruptException()) :
+                text == "fail" ? throw(nothing) : text)
             # wide rows first, so the buffer is larger than any row that follows
             failing(mood) = "SELECT i AS n, repeat('x', 2000 - i) AS pad, (CASE WHEN i = 40 THEN '$mood' ELSE 'ok' END)::ownership_mood AS mood FROM generate_series(1, 80) i ORDER BY i"
             # a registered parser throws on a malformed value at row 40 of 80
@@ -161,6 +162,12 @@ function test_result_ownership(conn, cfg)
             @test only(DBInterface.execute(fconn, "SELECT 'ok'::ownership_mood AS m")).m == "ok"
             # an interrupt raised inside decoding, at the same row
             @test_throws InterruptException DBInterface.execute(fconn, failing("stop"))
+            @test small_ok(DBInterface.execute(fconn, small_sql))
+            # A thrown nothing must not silently drop the failed row, even
+            # when the parser fails in a later cursor batch.
+            @test_throws Nothing DBInterface.execute(fconn, failing("fail"))
+            @test_throws Nothing collect(Postgres.cursor(fconn, failing("fail"); fetchsize=25))
+            @test !Postgres.in_transaction(fconn)
             @test small_ok(DBInterface.execute(fconn, small_sql))
             # an interrupt delivered while the result is half read: the server
             # has sent the first rows and sleeps at row 50
