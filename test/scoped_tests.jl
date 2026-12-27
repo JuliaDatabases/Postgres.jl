@@ -253,6 +253,15 @@ function test_scoped_database(cfg)
                     @test length(fetch(Postgres.spawn_queryall(Item, "SELECT id, name, size FROM postgres_scoped_items ORDER BY id"))) == 2
                 end
 
+                @testset "reuse a scoped statement after a conversion error" begin
+                    sql = raw"SELECT i AS x, 'row' AS s FROM generate_series(1, $1::int) i"
+                    Postgres.with_db_connection() do
+                        @test_throws InexactError Postgres.queryall(Int8Row, sql, (200,))
+                        @test Postgres.query(@NamedTuple{x::Int, s::String}, sql, (1,)) == (x=1, s="row")
+                        @test only(Postgres.execute(sql, (1,))).x == 1
+                    end
+                end
+
                 @testset "omitted and empty statement parameters" begin
                     Row = @NamedTuple{n::Int}
                     Postgres.with_db_connection() do
