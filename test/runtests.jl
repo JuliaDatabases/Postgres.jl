@@ -546,6 +546,7 @@ include("batch.jl")
 include("notification_deadlines.jl")
 include("read_timeout_fake_server.jl")
 include("trim_compile_tests.jl")
+include("scoped_tests.jl")
 
 @testset "Postgres" begin
     test_timestamps()
@@ -568,6 +569,12 @@ include("trim_compile_tests.jl")
                 :get_cached_statements, :clear_statement_cache!, :set_statement_cache_maxsize!,
                 :get_server_parameter, :get_server_parameters, :get_statement_timeout, :set_statement_timeout!,
                 :acquire, :release, :with_connection, :describe, :isvalid,
+                :DBPool, :DB_POOL, :DB_CONNECTION, :IN_TRANSACTION, :QUERY_COUNTER,
+                :with_db_pool, :with_db_connection, :with_query_counter, :query_count,
+                :current_pool, :current_connection, :pool_limit, :pool_stats, :drain!, :invalidate_schema!,
+                :read_snapshot, :savepoint, :spawn_read, :spawn_queryall, :SpawnedRead,
+                :query, :queryall, :execute, :sqlstate, :constraint_name, :error_brief, :StatementNotRun,
+                :pg_date_string, :pg_datetime_string,
                 :Batch, :BatchResult, :queue!, :run!,
             ])
             @test Set(names(Postgres)) == union(exported, public_names)
@@ -1201,6 +1208,7 @@ include("trim_compile_tests.jl")
     test_batch_fake_server()
     test_notification_deadlines()
     test_notification_tls_deadlines()
+    test_scoped_unit()
     test_read_timeout_fake_server()
 
     require_integration = get(ENV, "POSTGRES_REQUIRE_INTEGRATION", "false") == "true"
@@ -1215,6 +1223,7 @@ include("trim_compile_tests.jl")
                 test_executemany(conn)
                 test_batch(cfg)
                 test_typed_read_compatibility(conn)
+                test_scoped_database(cfg)
                 run_postgres_trim_compile_tests(cfg)
                 @testset "Auth" begin
                     if occursin("trust", DEFAULT_AUTH) || occursin("trust", DEFAULT_INITDB_ARGS)

@@ -14,6 +14,8 @@ Parsers = "69de0a69-1ddd-5017-9359-2bf0b02dc9f0"
 Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 Reseau = "802f3686-a58f-41ce-bb0c-3c43c75bba36"
 SASLAuth = "cca00f77-35de-46b7-a2e1-4a86bed9cc56"
+ScopedValues = "7e506255-f358-4e82-b7e4-beb19740aa63"
+Sockets = "6462fe0b-24de-5631-8697-dd941f90decc"
 StructUtils = "ec057cc2-7a8d-4b58-b3b3-92acb9f63b42"
 Tables = "bd369af6-aec1-5ad0-b16a-f7cc5008161c"
 URIs = "5c2747f8-b7ea-4ff2-ba2e-563bfd36b1d4"
@@ -36,6 +38,7 @@ Random = "1.10"
 # Reseau 1.7.1 verifies IP-address hosts when the TLS client falls back to TLS 1.2.
 Reseau = "1.7.1"
 SASLAuth = "1.1.0"
+ScopedValues = "1.6.2"
 Sockets = "1.10"
 StructUtils = "2.3"
 Tables = "1"
@@ -49,8 +52,7 @@ Aqua = "4c88cf16-eb10-579e-8560-4a9242c79595"
 Distributed = "8ba89e20-285c-5b6f-9357-94700520ee1b"
 Harbor = "af79dbb9-1a80-47ad-8928-192a4af69376"
 Pkg = "44cfe95a-1eb2-52ea-b672-e2afdf69b78f"
-Sockets = "6462fe0b-24de-5631-8697-dd941f90decc"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [targets]
-test = ["Aqua", "Distributed", "Harbor", "Pkg", "Sockets", "Test"]
+test = ["Aqua", "Distributed", "Harbor", "Pkg", "Test"]

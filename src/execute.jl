@@ -464,6 +464,16 @@ end
     StructUtils.arraylike(T) ? StructUtils.make(T, e, e.style) :
     only(StructUtils.make(Vector{T}, e, e.style))
 
+# The caller holds the connection lock. A failed statement or row conversion
+# also drains through ReadyForQuery, whose transaction status is authoritative.
+@inline function decode_result(conn::Connection, ::Type{T}, e::API.Exec) where {T}
+    try
+        return decode(T, e)
+    finally
+        conn.server_in_transaction = API.in_transaction_status(e.tx_status[])
+    end
+end
+
 function read_portal_batch!(cursor::Cursor)
     conn = cursor.conn
     rows = ResultRow[]
@@ -655,13 +665,7 @@ function DBInterface.execute(stmt::Statement, params=nothing, ::Type{T}=Any; deb
     try
         @lock stmt.conn.lock begin
             e = exec_prepared!(stmt, params, actual_debug)
-            # in a finally: a failed statement still drained to ReadyForQuery
-            # and its status is authoritative.
-            try
-                result = decode(T, e)
-            finally
-                stmt.conn.server_in_transaction = API.in_transaction_status(e.tx_status[])
-            end
+            result = decode_result(stmt.conn, T, e)
         end
         log_enabled && query_log_safely(style, :execute, (sql=stmt.sql, params=params, duration_ns=time_ns() - start_ns, success=true))
         return result
@@ -699,12 +703,7 @@ function DBInterface.execute(conn::Connection, sql::AbstractString, params=nothi
         @lock conn.lock begin
             checkconn(conn)
             e = exec_sql!(conn, sql_str, params, actual_debug, prepare)
-            # in a finally, as in the statement-execute method above
-            try
-                result = decode(T, e)
-            finally
-                conn.server_in_transaction = API.in_transaction_status(e.tx_status[])
-            end
+            result = decode_result(conn, T, e)
         end
         log_enabled && query_log_safely(style, :execute, (sql=sql_str, params=params, duration_ns=time_ns() - start_ns, success=true))
         return result
