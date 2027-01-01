@@ -342,6 +342,88 @@ function writestartupmessage(
     return nothing
 end
 
+# A BEGIN that start_transaction held back, to travel with the transaction's
+# first statement. It is in flight from just before the write until its command
+# tag arrives: an interrupt in between leaves it unknown whether the server has
+# an open transaction, so the connection must not be used again.
+@enum BeginState::UInt8 BEGIN_NONE BEGIN_PENDING BEGIN_IN_FLIGHT BEGIN_FAILED
+
+mutable struct DeferredBegin
+    state::BeginState
+    sql::String
+end
+DeferredBegin() = DeferredBegin(BEGIN_NONE, "")
+
+# Write an encoded segment that ends in its only Sync, behind the pending BEGIN
+# if there is one. After an error the server discards messages until Sync, so a
+# BEGIN that fails takes the statement behind it along. With a Sync (or a simple
+# Query) of its own, that statement would run and commit by itself.
+#
+# Converting a parameter or logging a message can run user code that uses the
+# connection, and so sends the BEGIN or ends the transaction. Decide here, when
+# the segment is complete and nothing else can run before the write. This is why
+# BEGIN is not in the debug log here; start_transaction logs it.
+function write_segment(socket, segment::Vector{UInt8}, deferred::DeferredBegin)
+    if deferred.state == BEGIN_IN_FLIGHT
+        # interrupted, with the error hidden by that user code
+        abort(socket)
+        throw(PostgresInterfaceError("postgres connection has been closed or disconnected"))
+    end
+    deferred.state == BEGIN_FAILED &&
+        throw(PostgresInterfaceError("the transaction's BEGIN failed, so no statement can run in it; roll it back first"))
+    if deferred.state == BEGIN_PENDING
+        buf = IOBuffer()
+        _write_messages_to_buffer(buf, false, (('P', "", deferred.sql, Int16(0)),
+            ('B', "", "", Int16(0), Int16(0), Int16(0)), ('E', "", Int32(0))))
+        write(buf, segment)
+        segment = take!(buf)
+        socket.ready_status = 0 # only a new ReadyForQuery permits reuse
+        deferred.state = BEGIN_IN_FLIGHT
+    end
+    write_all(socket, segment)
+    return
+end
+
+# Read the replies to a BEGIN sent by write_segment, which come before those of
+# its statement. If the server refused it, no transaction is open and nothing
+# behind it ran; the caller must refuse the rest of the transaction.
+function read_begin!(style::AbstractPostgresStyle, socket, debug::Bool, server_parameters, deferred::DeferredBegin)
+    deferred.state == BEGIN_IN_FLIGHT || return
+    try
+        read_empty(style, socket, debug, '1', "invalid ParseComplete length from server", server_parameters)
+        read_empty(style, socket, debug, '2', "invalid BindComplete length from server", server_parameters)
+        _, len = read_expected(style, socket, debug, 'C'; server_parameters)
+        tag = commandComplete(len, socket)
+        tag == "BEGIN" || throw(Error("expected BEGIN but PostgreSQL completed $tag"))
+        deferred.state = BEGIN_NONE
+    catch
+        # Only an error drained to ReadyForQuery, outside a transaction, leaves
+        # a connection in a known state.
+        if isopen(socket) && socket.ready_status == UInt8('I')
+            deferred.state = BEGIN_FAILED
+        else
+            close(socket)
+        end
+        rethrow()
+    end
+    return
+end
+
+# Send the pending BEGIN by itself, for operations that cannot carry it.
+function send_begin!(style::AbstractPostgresStyle, socket, debug::Bool, server_parameters, deferred::DeferredBegin)
+    try
+        writemessages(socket, debug, ('S',); deferred)
+        read_begin!(style, socket, debug, server_parameters, deferred)
+        _, len = read_expected(style, socket, debug, 'Z'; server_parameters)
+        status = read_ready_status(socket, len)
+        status == UInt8('T') || throw(Error("unexpected transaction status after BEGIN"))
+    catch
+        deferred.state == BEGIN_FAILED || close(socket)
+        rethrow()
+    end
+    return
+end
+
 _write_messages_to_buffer(buf, debug, ::Tuple{}) = nothing
 function _write_messages_to_buffer(buf, debug, msgs::Tuple)
     _write_message_to_buffer(buf, debug, first(msgs))
@@ -349,11 +431,16 @@ function _write_messages_to_buffer(buf, debug, msgs::Tuple)
     return nothing
 end
 
-function writemessages(socket, debug::Bool, msgs::Vararg{Tuple, N}; close_name=nothing) where {N}
+function writemessages(socket, debug::Bool, msgs::Vararg{Tuple, N}; close_name=nothing,
+                       deferred::Union{Nothing, DeferredBegin}=nothing) where {N}
     buf = IOBuffer()
     close_name === nothing || _write_message_to_buffer(buf, debug, ('C', UInt8('S'), close_name))
     _write_messages_to_buffer(buf, debug, msgs)
-    write_all(socket, take!(buf))
+    if deferred === nothing
+        write_all(socket, take!(buf))
+    else
+        write_segment(socket, take!(buf), deferred)
+    end
     return
 end
 
@@ -1010,15 +1097,16 @@ new_statement_name() = randstring(Random.RandomDevice(), 36)
 # pooler cannot switch backends between Parse and Bind of an unnamed statement.
 function send_prepare(style::AbstractPostgresStyle, socket, name::String, sql::String,
                       params::Union{Nothing, Vector{Union{String, Missing}}}, debug::Bool,
-                      server_parameters, close_name)
+                      server_parameters, close_name, deferred::DeferredBegin)
     parse = ('P', name, sql, Int16(0))
     describe = ('D', UInt8('S'), name)
     if params === nothing
-        writemessages(socket, debug, parse, describe, ('S',); close_name)
+        writemessages(socket, debug, parse, describe, ('S',); close_name, deferred)
     else
         bind = ('B', "", name, Int16(0), bind_param_count(length(params)), Params(params), Int16(0))
-        writemessages(socket, debug, parse, describe, bind, ('E', "", Int32(0)), ('S',); close_name)
+        writemessages(socket, debug, parse, describe, bind, ('E', "", Int32(0)), ('S',); close_name, deferred)
     end
+    read_begin!(style, socket, debug, server_parameters, deferred)
     close_name === nothing || read_empty(style, socket, debug, '3', "invalid CloseComplete length from server", server_parameters)
     return
 end
@@ -1385,12 +1473,14 @@ end
 function exec(style::S, socket::BufferedConn, stmtname::String,
               params::Vector{Union{String, Missing}}, names, typeIds,
               type_registry::Dict{Int, TypeInfo}, debug::Bool, rowlimit::Int=0,
-              server_parameters::Dict{String, String}=Dict{String, String}()) where {S <: AbstractPostgresStyle}
+              server_parameters::Dict{String, String}=Dict{String, String}(),
+              deferred::DeferredBegin=DeferredBegin()) where {S <: AbstractPostgresStyle}
     #TODO: support binary format: here and in applycast
     npformats = Int16(0) # all params use text format
     nparams = bind_param_count(length(params))
     # bind, then execute, then sync
-    writemessages(socket, debug, ('B', "", stmtname, npformats, nparams, Params(params), Int16(0)), ('E', "", Int32(rowlimit)), ('S',))
+    writemessages(socket, debug, ('B', "", stmtname, npformats, nparams, Params(params), Int16(0)), ('E', "", Int32(rowlimit)), ('S',); deferred)
+    read_begin!(style, socket, debug, server_parameters, deferred)
     return read_bind_result(style, socket, names, typeIds, type_registry, debug, server_parameters)
 end
 

@@ -269,6 +269,26 @@ DBInterface.transaction(conn; mode="ISOLATION LEVEL REPEATABLE READ READ ONLY") 
 end
 ```
 
+A transaction with one statement takes three round trips: `BEGIN`, the
+statement and `COMMIT`. With `defer_begin=true`, `BEGIN` travels with the first
+statement, which makes it two.
+
+```julia
+Postgres.transaction(conn; defer_begin=true) do tx
+    DBInterface.execute(tx, "INSERT INTO tx_demo VALUES (3)")
+end
+```
+
+If `BEGIN` fails, the server skips the statement sent behind it, and the driver
+refuses the rest of the transaction. Keep these differences in mind:
+
+- The transaction starts at its first statement, and so does `now()`.
+- A lost connection or an invalid `mode` is reported by the first statement. The
+  driver never reconnects or sends anything again inside the transaction.
+- A transaction without statements sends nothing, so it reports nothing either.
+- `COPY`, `execute_script` and nested transactions send `BEGIN` by itself first
+  and save nothing.
+
 ## Scoped Pools And Queries
 
 Use [`Postgres.with_db_pool`](@ref) to share a bounded pool with tasks started

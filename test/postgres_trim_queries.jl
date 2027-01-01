@@ -179,7 +179,7 @@ function run_postgres_trim_queries()::Nothing
                 "{1,2,3}", "{math,poetry}", "{\"theme\": \"dark\"}",
             ), TrimId)
         _check(first_id.profile_id == 1, "unexpected inserted id")
-        DBInterface.transaction(conn; mode="READ WRITE") do
+        DBInterface.transaction(conn; mode="READ WRITE", defer_begin=true) do
             DBInterface.execute(conn, insert_sql, (
                 Int32(2), "Grace", missing, DateTime(2024, 1, 3, 4, 5, 6), DateTime(2024, 2, 1), missing, true,
                 missing, "0.00", "trim_paused", UUID("87654321-4321-8765-4321-876543218765"),

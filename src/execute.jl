@@ -104,8 +104,8 @@ function Base.show(io::IO, stmt::Statement)
     print(io, stmt.sql)
 end
 
-function checkstmt(stmt::Statement)
-    checkconn(stmt.conn)
+function checkstmt(stmt::Statement; carries_begin::Bool=false)
+    checkconn(stmt.conn; carries_begin)
     stmt.closed && throw(PostgresInterfaceError("statement has been closed"))
     if stmt.cached
         cached = get(stmt.conn.statements, stmt.sql, nothing)
@@ -180,8 +180,13 @@ end
 function prepare_new(conn::Connection, sql::String, params, debug::Bool, caching::Bool)
     name = caching || params === nothing ? API.new_statement_name() : ""
     old = caching && length(conn.statements) >= conn.statement_cache_maxsize ? lru_statement(conn) : nothing
-    API.send_prepare(conn.style, conn.socket, name, sql, params, debug, conn.server_parameters,
-                     old === nothing ? nothing : old.name)
+    carries_begin = conn.deferred_begin.state == API.BEGIN_PENDING
+    try
+        API.send_prepare(conn.style, conn.socket, name, sql, params, debug, conn.server_parameters,
+                         old === nothing ? nothing : old.name, conn.deferred_begin)
+    finally
+        carries_begin && note_begin!(conn)
+    end
     # CloseComplete is independent of the following Parse. If Parse fails,
     # the old name is already gone, but a failed Close leaves it cached.
     if old !== nothing
@@ -196,7 +201,7 @@ end
 function DBInterface.prepare(conn::Connection, sql::AbstractString; debug::Bool=false)
     sql_str = String(sql)
     @lock conn.lock begin
-        checkconn(conn)
+        checkconn(conn; carries_begin=true)
         # check if we've already prepared this sql before
         cached = get(conn.statements, sql_str, nothing)
         if cached !== nothing
@@ -215,6 +220,7 @@ end
 function DBInterface.close!(stmt::Statement)
     @lock stmt.conn.lock begin
         stmt.closed && return
+        abort_unknown_begin!(stmt.conn)
         if !isopen(stmt.conn.socket)
             stmt.closed = true
             return
@@ -268,6 +274,7 @@ function close_cursor!(cursor::Cursor, commit::Bool)
             cursor.portal_closed = true
             cursor.done = true
             empty!(cursor.buffer)
+            abort_unknown_begin!(cursor.conn)
             if isopen(cursor.conn.socket)
                 API.writemessages(cursor.conn.socket, cursor.conn.debug, ('C', UInt8('P'), cursor.portal), ('S',))
                 API.waitfor(cursor.conn.style, cursor.conn.socket, cursor.conn.debug, '3', 'Z';
@@ -620,17 +627,22 @@ end
 # of `DBInterface.execute`, which is compiled once for every result type.
 @noinline function exec_prepared!(stmt::Statement, params, debug::Bool)
     # check that connection/statement are ok
-    checkstmt(stmt)
+    checkstmt(stmt; carries_begin=true)
     conn = stmt.conn
+    carries_begin = false
     return try
         bind_params!(stmt.params, params, stmt.sql)
+        # only now: converting a parameter can itself use the connection
+        carries_begin = conn.deferred_begin.state == API.BEGIN_PENDING
         API.exec(conn.style, conn.socket, stmt.name, stmt.params,
                  stmt.names, stmt.typeIds, conn.type_registry,
-                 debug, 0, conn.server_parameters)
+                 debug, 0, conn.server_parameters, conn.deferred_begin)
     catch err
-        err isa API.Error && discard_rejected_statement!(stmt, err)
+        # a refused BEGIN says nothing about the statement behind it
+        err isa API.Error && conn.deferred_begin.state != API.BEGIN_FAILED && discard_rejected_statement!(stmt, err)
         rethrow()
     finally
+        carries_begin && note_begin!(conn)
         # Bound strings can contain credentials or personal data. The
         # vector must be cleared even if local parameter validation or
         # the server Bind fails.
@@ -714,7 +726,7 @@ function DBInterface.execute(conn::Connection, sql::AbstractString, params=nothi
     result = nothing
     try
         @lock conn.lock begin
-            checkconn(conn)
+            checkconn(conn; carries_begin=true)
             e = exec_sql!(conn, sql_str, params, actual_debug, prepare)
             result = decode_result(conn, T, e)
         end
