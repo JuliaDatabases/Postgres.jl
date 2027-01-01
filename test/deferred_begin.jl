@@ -41,6 +41,14 @@ function record_rest!(events, sock)
     end
 end
 
+# Records the transaction status a notice callback sees.
+struct StatusNoticeStyle <: Postgres.AbstractPostgresStyle
+    seen::Vector{Symbol}
+end
+const STATUS_CONNECTION = Ref{Any}()
+Postgres.notice_callback(style::StatusNoticeStyle, notice) =
+    push!(style.seen, Postgres.transaction_status(STATUS_CONNECTION[]))
+
 function test_deferred_begin_fake_server()
 @testset "deferred BEGIN against a scripted server" begin
     @testset "one segment with one Sync" begin
@@ -253,6 +261,41 @@ function test_deferred_begin_fake_server()
             @test !isopen(conn)
         end
         @test isempty(later)
+    end
+    @testset "transaction_status in a notice callback" begin
+        seen = Symbol[]
+        with_fake_server(serve_idle(sock -> begin
+            read_segment(sock)
+            notice = notice_msg("NOTICE", "00000", "hi")
+            # one notice from BEGIN, one from its statement
+            send(sock, vcat(pgmsg('1', UInt8[]), notice, BEGIN_REPLY[6:end],
+                            notice, in_transaction_reply("INSERT 0 1")))
+            for _ in 1:2 # a later statement, then a batch
+                read_segment(sock)
+                send(sock, vcat(notice, in_transaction_reply("INSERT 0 1")))
+            end
+            drain(sock)
+        end)) do port, accepted
+            conn = fake_connection(port, StatusNoticeStyle(seen); read_timeout=5)
+            STATUS_CONNECTION[] = conn
+            @test Postgres.transaction_status(conn) === :idle
+            Postgres.start_transaction(conn; defer_begin=true)
+            @test Postgres.transaction_status(conn) === :deferred
+            DBInterface.execute(conn, "INSERT")
+            @test seen == [:unknown, :unknown]
+            @test isopen(conn)
+            @test Postgres.transaction_status(conn) === :active
+            DBInterface.execute(conn, "INSERT")
+            @test seen == [:unknown, :unknown, :active]
+            batch = Postgres.Batch(conn)
+            Postgres.queue!(batch, "INSERT")
+            Postgres.run!(batch)
+            @test seen == [:unknown, :unknown, :active, :unknown]
+            @test isopen(conn)
+            @test Postgres.transaction_status(conn) === :active
+            close(conn)
+            @test Postgres.transaction_status(conn) === :unknown
+        end
     end
 end
 end
@@ -737,6 +780,79 @@ function test_deferred_begin(cfg)
             end
             @test isempty(rows())
         end
+    end
+    # Compared with the server after every step: a second connection reads the
+    # session's state, so the answer is not checked against the driver itself.
+    @testset "transaction_status, statement cache $maxsize" for maxsize in (0, 100)
+        conn = connect(statement_cache_maxsize=maxsize)
+        pid = scalar(conn, "SELECT pg_backend_pid()")
+        server() = scalar(witness, "SELECT state FROM pg_stat_activity WHERE pid = $pid")
+        run(sql) = outcome(() -> DBInterface.execute(conn, sql))
+        function check(status, state)
+            @test Postgres.transaction_status(conn) === status
+            @test timedwait(() -> server() == state, 5.0; pollint=0.01) == :ok
+        end
+        open, aborted = "idle in transaction", "idle in transaction (aborted)"
+        check(:idle, "idle")
+        @test run("SELECT 1/0") == "22012"
+        check(:idle, "idle")
+        for defer_begin in (false, true), finish in (Postgres.commit, Postgres.rollback)
+            Postgres.start_transaction(conn; defer_begin)
+            defer_begin ? check(:deferred, "idle") : check(:active, open)
+            insert(conn, 1)
+            check(:active, open)
+            finish(conn)
+            check(:idle, "idle")
+            delete_rows()
+        end
+        # an error, a savepoint that undoes it, and an error that COMMIT meets
+        Postgres.start_transaction(conn; defer_begin=true)
+        run("SAVEPOINT a")
+        check(:active, open)
+        @test run("SELECT 1/0") == "22012"
+        check(:failed, aborted)
+        @test run("SELECT 1") == "25P02"
+        check(:failed, aborted)
+        run("ROLLBACK TO SAVEPOINT a")
+        check(:active, open)
+        @test outcome(() -> insert(conn, "x")) != ""
+        check(:failed, aborted)
+        @test_throws "completed ROLLBACK" Postgres.commit(conn)
+        check(:idle, "idle")
+        # a refused BEGIN: the server has no transaction, and this one cannot go on
+        Postgres.start_transaction(conn; defer_begin=true, mode="ISOLATION LEVEL NONSENSE")
+        check(:deferred, "idle")
+        @test outcome(() -> insert(conn, 1)) == "42601"
+        check(:failed, "idle")
+        Postgres.rollback(conn)
+        check(:idle, "idle")
+        # the other ways to run SQL report it too
+        Postgres.start_transaction(conn; defer_begin=true)
+        Postgres.copy_from(conn, "COPY deferred_begin FROM STDIN", "7\n")
+        check(:active, open)
+        @test connect_err(() -> Postgres.copy_from(conn, "COPY deferred_begin FROM STDIN", "x\n")) isa Postgres.Error
+        check(:failed, aborted)
+        Postgres.rollback(conn)
+        Postgres.execute_script(conn, "BEGIN; SELECT 1")
+        check(:active, open)
+        Postgres.execute_script(conn, "COMMIT")
+        # raw control, which Postgres.in_transaction does not see
+        run("BEGIN")
+        check(:active, open)
+        @test !Postgres.in_transaction(conn)
+        run("SELECT 1/0")
+        check(:failed, aborted)
+        run("COMMIT")
+        check(:idle, "idle")
+        # lost: nothing is known any more
+        Postgres.start_transaction(conn)
+        scalar(witness, "SELECT pg_terminate_backend($pid)")
+        @test wait_for_backend_exit(witness, pid)
+        run("SELECT 1")
+        @test Postgres.transaction_status(conn) === :unknown
+        connect_err(() -> Postgres.rollback(conn))
+        @test isempty(rows())
+        close(conn)
     end
     DBInterface.execute(witness, "DROP TABLE deferred_begin")
     close(witness)

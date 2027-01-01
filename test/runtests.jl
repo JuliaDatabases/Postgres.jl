@@ -563,7 +563,7 @@ include("scoped_tests.jl")
                 :Error, :Notification, :PostgresRange, :AbstractPostgresStyle, :PostgresStyle,
                 :query_logging_enabled, :query_logger, :notice_callback, :notification_callback, :parse_dsn,
                 :validate_dsn, :ConnectionParameterError,
-                :transaction, Symbol("@transaction"), :start_transaction, :commit, :rollback, :in_transaction,
+                :transaction, Symbol("@transaction"), :start_transaction, :commit, :rollback, :in_transaction, :transaction_status,
                 :cursor, :execute_script, :copy_from, :copy_to, :load!, :listen!, :unlisten!, :notify!, :wait_for_notification,
                 :register_type!, :register_enum!, :register_composite!, :register_range!,
                 :command_tag, :rows_affected, :cancel_query!, :escape_identifier, :escape_literal,

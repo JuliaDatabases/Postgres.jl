@@ -289,6 +289,11 @@ refuses the rest of the transaction. Keep these differences in mind:
 - `COPY`, `execute_script` and nested transactions send `BEGIN` by itself first
   and save nothing.
 
+`Postgres.transaction_status(conn)` tells, without a round trip, whether the
+connection is `:idle`, `:deferred`, `:active`, `:failed` or `:unknown`. A
+connection pool can use it to check what it gets back, and code that caught an
+error to learn that `COMMIT` would roll back.
+
 ## Scoped Pools And Queries
 
 Use [`Postgres.with_db_pool`](@ref) to share a bounded pool with tasks started

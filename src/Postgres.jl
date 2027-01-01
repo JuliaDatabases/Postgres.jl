@@ -1263,6 +1263,41 @@ Whether the connection currently has an open transaction, including one whose
 """
 in_transaction(conn::Connection) = @lock conn.lock conn.in_transaction
 
+"""
+    Postgres.transaction_status(conn) -> Symbol
+
+The state of the connection's transaction, from the server's last reply and so
+without a round trip. Like libpq's `PQtransactionStatus`, it also sees a
+transaction opened or ended with raw SQL, which [`in_transaction`](@ref
+Postgres.in_transaction) does not.
+
+- `:idle`: no transaction is open.
+- `:deferred`: a `BEGIN` waits for the first statement (see `defer_begin` in
+  [`start_transaction`](@ref Postgres.start_transaction)).
+- `:active`: a transaction is open.
+- `:failed`: a statement or the deferred `BEGIN` failed. Only a rollback, of the
+  transaction or to a savepoint, can follow: `COMMIT` would roll back.
+- `:unknown`: the session is lost, or the replies to a deferred `BEGIN` and its
+  first statement, or to a [`Batch`](@ref Postgres.Batch), are still being read.
+  A notice callback can see this.
+
+It waits for an operation that another task is running on the connection.
+"""
+function transaction_status(conn::Connection)
+    @lock conn.lock begin
+        isopen(conn.socket) || return :unknown
+        begin_state = conn.deferred_begin.state
+        begin_state == API.BEGIN_PENDING && return :deferred
+        begin_state == API.BEGIN_IN_FLIGHT && return :unknown
+        begin_state == API.BEGIN_FAILED && return :failed
+        status = conn.socket.ready_status
+        status == UInt8('I') && return :idle
+        status == UInt8('T') && return :active
+        status == UInt8('E') && return :failed
+        return :unknown
+    end
+end
+
 # Forget the driver's side of a transaction that is over.
 function reset_transaction!(conn::Connection)
     conn.deferred_begin.state = API.BEGIN_NONE
@@ -1610,7 +1645,7 @@ include("scoped.jl")
         "Error, Notification, PostgresRange, AbstractPostgresStyle, PostgresStyle, " *
         "query_logging_enabled, query_logger, notice_callback, notification_callback, parse_dsn, " *
         "validate_dsn, ConnectionParameterError, " *
-        "transaction, @transaction, start_transaction, commit, rollback, in_transaction, " *
+        "transaction, @transaction, start_transaction, commit, rollback, in_transaction, transaction_status, " *
         "cursor, Batch, BatchResult, queue!, run!, execute_script, copy_from, copy_to, load!, listen!, unlisten!, notify!, wait_for_notification, " *
         "register_type!, register_enum!, register_composite!, register_range!, " *
         "command_tag, rows_affected, cancel_query!, escape_identifier, escape_literal, " *
