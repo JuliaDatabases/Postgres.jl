@@ -169,6 +169,9 @@ mutable struct Connection{T, S <: API.AbstractPostgresStyle} <: DBInterface.Conn
     # level is a savepoint inside the caller's transaction, and the final
     # commit/rollback must not COMMIT/ROLLBACK the caller's work
     owns_base_transaction::Bool
+    # the BEGIN that start_transaction(conn; defer_begin=true) has not sent
+    # yet. Unless its state is BEGIN_NONE, the transaction is at depth 1
+    const deferred_begin::API.DeferredBegin
 
     function Connection(; host::AbstractString="", user::AbstractString=ConnectionString.default_user(), password::Union{AbstractString, Nothing}=nothing, dbname::AbstractString="", port::Integer=5432, debug::Bool=false, reconnect::Bool=false, application_name::Union{AbstractString, Nothing}=nothing, options::Union{AbstractString, Nothing}=nothing, connect_timeout::Union{Integer, Nothing}=nothing, sslmode::Union{AbstractString, Nothing}=nothing, sslrootcert::Union{AbstractString, Nothing}=nothing, sslcert::Union{AbstractString, Nothing}=nothing, sslkey::Union{AbstractString, Nothing}=nothing, sslcapath::Union{AbstractString, Nothing}=nothing, sslservername::Union{AbstractString, Nothing}=nothing, gssencmode::Union{AbstractString, Nothing}=nothing, krbsrvname::Union{AbstractString, Nothing}=nothing, gssdelegation::Bool=false, statement_timeout::Union{Integer, Nothing}=nothing, read_timeout::Union{Integer, Nothing}=nothing, statement_cache_maxsize::Integer=100, numeric_overflow::Symbol=:warn, style::API.AbstractPostgresStyle=PostgresStyle())
         numeric_overflow in (:warn, :error) || throw(ArgumentError("numeric_overflow must be :warn or :error"))
@@ -211,7 +214,7 @@ mutable struct Connection{T, S <: API.AbstractPostgresStyle} <: DBInterface.Conn
         socket.read_timeout_ns = API.timeout_ns(read_timeout_val)
         registry = Dict(API.DEFAULT_TYPE_REGISTRY)
         registry[1700] = API.TypeInfo(API.NumericValue, (val, registry) -> API.parse_numeric(val, numeric_overflow))
-        return new{Statement{typeof(style)}, typeof(style)}(ReentrantLock(), socket, host, user, password, dbname, port, app_name, options_val, timeout, sslmode_val, sslrootcert_val, sslcert_val, sslkey_val, sslcapath_val, sslservername_val, gssencmode_val, krbsrvname_val, gssdelegation, statement_timeout_val, pid, skey, Dict{String, Statement{typeof(style)}}(), maxsize, 0, server_params, registry, false, reconnect, debug, style, false, 0, String[], 1, false, true)
+        return new{Statement{typeof(style)}, typeof(style)}(ReentrantLock(), socket, host, user, password, dbname, port, app_name, options_val, timeout, sslmode_val, sslrootcert_val, sslcert_val, sslkey_val, sslcapath_val, sslservername_val, gssencmode_val, krbsrvname_val, gssdelegation, statement_timeout_val, pid, skey, Dict{String, Statement{typeof(style)}}(), maxsize, 0, server_params, registry, false, reconnect, debug, style, false, 0, String[], 1, false, true, API.DeferredBegin())
     end
 end
 
@@ -252,6 +255,7 @@ function isvalid(conn::Connection)
     trylock(conn.lock) || return true
     try
         conn.closed && return false
+        abort_unknown_begin!(conn)
         isopen(conn.socket) || return false
         socket = conn.socket
         for _ in 1:16
@@ -356,6 +360,7 @@ Close all server-side prepared statements in the connection's cache and empty it
 """
 function clear_statement_cache!(conn::Connection)
     @lock conn.lock begin
+        abort_unknown_begin!(conn) && disconnected()
         for (sql, stmt) in conn.statements
             if !stmt.closed
                 API.close_statement(conn.style, conn.socket, stmt.name, conn.debug, conn.server_parameters)
@@ -375,6 +380,7 @@ eviction). `0` disables caching and closes all currently cached statements.
 """
 function set_statement_cache_maxsize!(conn::Connection, maxsize::Integer)
     @lock conn.lock begin
+        abort_unknown_begin!(conn) && disconnected()
         conn.statement_cache_maxsize = max(0, Int(maxsize))
         if conn.statement_cache_maxsize == 0
             for (sql, stmt) in conn.statements
@@ -852,8 +858,34 @@ end
 
 disconnected() = throw(PostgresInterfaceError("postgres connection has been closed or disconnected"))
 
-function checkconn(conn::Connection)
+# An operation was interrupted between writing a deferred BEGIN and reading its
+# reply. The server may or may not have an open transaction, and replies may
+# still be on their way: close the connection, so that no statement can run
+# outside the transaction. Returns whether it did.
+function abort_unknown_begin!(conn::Connection)
     Base.assert_havelock(conn.lock)
+    conn.deferred_begin.state == API.BEGIN_IN_FLIGHT && isopen(conn.socket) || return false
+    API.abort(conn.socket)
+    return true
+end
+
+# After a segment that carried the deferred BEGIN: a statement that failed
+# behind it leaves the transaction open, in the failed state. Before the
+# segment's ReadyForQuery, BEGIN's own reply tells.
+function note_begin!(conn::Connection)
+    status = conn.socket.ready_status
+    conn.server_in_transaction = isopen(conn.socket) &&
+        (status == 0 ? conn.deferred_begin.state == API.BEGIN_NONE : API.in_transaction_status(status))
+    return
+end
+
+# Every operation that runs SQL calls this first. A pending BEGIN is sent here,
+# by itself, unless the caller sends its statement through a function that
+# carries it (`carries_begin`), so an operation that knows nothing about it
+# costs a round trip and never runs outside the transaction.
+function checkconn(conn::Connection; carries_begin::Bool=false)
+    Base.assert_havelock(conn.lock)
+    abort_unknown_begin!(conn)
     if !isopen(conn.socket) && !conn.closed
         # connection is closed, but not explicitly, reconnect
         conn.in_transaction && throw(PostgresInterfaceError("postgres connection has been closed or disconnected; reconnect disabled during transaction"))
@@ -862,9 +894,7 @@ function checkconn(conn::Connection)
         socket.read_timeout_ns = conn.socket.read_timeout_ns
         conn.socket = socket
         empty!(conn.statements)
-        conn.in_transaction = false
-        conn.transaction_depth = 0
-        empty!(conn.transaction_savepoints)
+        reset_transaction!(conn)
         # the server-side transaction died with the old socket; a stale flag
         # would trigger a spurious ROLLBACK on the fresh session
         conn.server_in_transaction = false
@@ -873,6 +903,16 @@ function checkconn(conn::Connection)
         @warn "postgres connection was closed; reconnected"
     end
     isopen(conn.socket) || disconnected()
+    deferred = conn.deferred_begin
+    deferred.state == API.BEGIN_FAILED &&
+        throw(PostgresInterfaceError("the transaction's BEGIN failed, so no statement can run in it; roll it back first"))
+    if deferred.state == API.BEGIN_PENDING && !carries_begin
+        try
+            API.send_begin!(conn.style, conn.socket, conn.debug, conn.server_parameters, deferred)
+        finally
+            note_begin!(conn)
+        end
+    end
     return
 end
 
@@ -1014,13 +1054,16 @@ function reset_pooled_connection!(conn::Connection)
     (in_transaction(conn) || (@lock conn.lock conn.server_in_transaction)) || return true
     try
         @lock conn.lock begin
+            if conn.deferred_begin.state in (API.BEGIN_PENDING, API.BEGIN_FAILED)
+                # the server has no transaction to roll back
+                reset_transaction!(conn)
+                return true
+            end
             checkconn(conn)
             try
                 execute_simple(conn, "ROLLBACK")
             finally
-                conn.in_transaction = false
-                conn.transaction_depth = 0
-                empty!(conn.transaction_savepoints)
+                reset_transaction!(conn)
             end
         end
         return true
@@ -1138,7 +1181,7 @@ function new_transaction_savepoint!()
 end
 
 """
-    Postgres.start_transaction(conn; mode="")
+    Postgres.start_transaction(conn; mode="", defer_begin=false)
 
 Begin a transaction (`BEGIN`). If a transaction is already open, create a
 savepoint instead, so transactions nest. Pair with [`commit`](@ref
@@ -1149,8 +1192,17 @@ Postgres.commit) or [`rollback`](@ref Postgres.rollback); prefer
 `mode` is trusted SQL text following `BEGIN`, such as
 `"ISOLATION LEVEL REPEATABLE READ READ ONLY"`. A semicolon in `mode` or a
 nonempty `mode` inside an open transaction throws an `ArgumentError`.
+
+With `defer_begin=true`, `BEGIN` is not sent until the first statement and then
+travels with it, which saves a round trip. The server skips the statement if
+`BEGIN` fails. That error, a lost connection or an invalid `mode`, is then
+thrown by the first statement instead of here, and every later statement is
+refused until [`rollback`](@ref Postgres.rollback). The transaction, and so
+`now()`, starts at the first statement. A transaction without statements sends
+nothing and reports nothing. `COPY`, `execute_script` and nested transactions
+send `BEGIN` by itself first. It has no effect inside an open transaction.
 """
-function start_transaction(conn::Connection; mode::AbstractString="")
+function start_transaction(conn::Connection; mode::AbstractString="", defer_begin::Bool=false)
     @lock conn.lock begin
         checkconn(conn)
         if !isempty(mode)
@@ -1160,6 +1212,7 @@ function start_transaction(conn::Connection; mode::AbstractString="")
             occursin(';', mode) && throw(ArgumentError("transaction mode cannot contain a semicolon"))
         end
         if !conn.in_transaction
+            deferring = false
             if conn.server_in_transaction
                 # a transaction opened with raw SQL (execute(conn, "BEGIN"))
                 # belongs to the caller: nest inside it with a savepoint, as
@@ -1170,11 +1223,27 @@ function start_transaction(conn::Connection; mode::AbstractString="")
                 push!(conn.transaction_savepoints, savepoint)
                 conn.owns_base_transaction = false
             else
-                execute_simple(conn, isempty(mode) ? "BEGIN" : string("BEGIN ", mode); expected_tag="BEGIN")
+                sql = isempty(mode) ? "BEGIN" : string("BEGIN ", mode)
+                # Called from inside another operation on this connection (a
+                # parameter's conversion, a logger), a BEGIN held back would
+                # miss that operation's statement: send it now.
+                deferring = defer_begin && conn.lock.reentrancy_cnt == 1
+                deferring || execute_simple(conn, sql; expected_tag="BEGIN")
                 conn.owns_base_transaction = true
+            end
+            # A pending BEGIN must always have a commit or rollback, and an open
+            # transaction a BEGIN. Until both are in place the state is unknown,
+            # so that an interrupt in between closes the connection.
+            if deferring
+                conn.deferred_begin.sql = sql
+                conn.deferred_begin.state = API.BEGIN_IN_FLIGHT
             end
             conn.in_transaction = true
             conn.transaction_depth = 1
+            if deferring
+                conn.deferred_begin.state = API.BEGIN_PENDING
+                conn.debug && @info "deferring to the next statement: $sql"
+            end
         else
             # Start a SAVEPOINT for nested transactions
             savepoint = new_transaction_savepoint!()
@@ -1189,17 +1258,60 @@ end
 """
     Postgres.in_transaction(conn) -> Bool
 
-Whether the connection currently has an open transaction.
+Whether the connection currently has an open transaction, including one whose
+`BEGIN` is deferred.
 """
 in_transaction(conn::Connection) = @lock conn.lock conn.in_transaction
+
+"""
+    Postgres.transaction_status(conn) -> Symbol
+
+The state of the connection's transaction, from the server's last reply and so
+without a round trip. Like libpq's `PQtransactionStatus`, it also sees a
+transaction opened or ended with raw SQL, which [`in_transaction`](@ref
+Postgres.in_transaction) does not.
+
+- `:idle`: no transaction is open.
+- `:deferred`: a `BEGIN` waits for the first statement (see `defer_begin` in
+  [`start_transaction`](@ref Postgres.start_transaction)).
+- `:active`: a transaction is open.
+- `:failed`: a statement or the deferred `BEGIN` failed. Only a rollback, of the
+  transaction or to a savepoint, can follow: `COMMIT` would roll back.
+- `:unknown`: the session is lost, or the replies to a deferred `BEGIN` and its
+  first statement, or to a [`Batch`](@ref Postgres.Batch), are still being read.
+  A notice callback can see this.
+
+It waits for an operation that another task is running on the connection.
+"""
+function transaction_status(conn::Connection)
+    @lock conn.lock begin
+        isopen(conn.socket) || return :unknown
+        begin_state = conn.deferred_begin.state
+        begin_state == API.BEGIN_PENDING && return :deferred
+        begin_state == API.BEGIN_IN_FLIGHT && return :unknown
+        begin_state == API.BEGIN_FAILED && return :failed
+        status = conn.socket.ready_status
+        status == UInt8('I') && return :idle
+        status == UInt8('T') && return :active
+        status == UInt8('E') && return :failed
+        return :unknown
+    end
+end
+
+# Forget the driver's side of a transaction that is over.
+function reset_transaction!(conn::Connection)
+    conn.deferred_begin.state = API.BEGIN_NONE
+    conn.in_transaction = false
+    conn.transaction_depth = 0
+    empty!(conn.transaction_savepoints)
+    return
+end
 
 # Forget a transaction whose session is already gone. Nothing can be sent to
 # end it, and leaving the flags set makes checkconn refuse to reconnect.
 function clear_transaction_state!(conn::Connection)
     @lock conn.lock begin
-        conn.in_transaction = false
-        conn.transaction_depth = 0
-        empty!(conn.transaction_savepoints)
+        reset_transaction!(conn)
         conn.server_in_transaction = false
     end
     return
@@ -1213,14 +1325,21 @@ Commit the current transaction (or release one level of transaction nesting).
 function commit(conn::Connection)
     @lock conn.lock begin
         !conn.in_transaction && throw(PostgresInterfaceError("no transaction in progress"))
+        abort_unknown_begin!(conn)
         # a dead socket took the transaction with it: clear the bookkeeping
         # before reporting, or checkconn will refuse to reconnect forever
         # ("reconnect disabled during transaction")
         if !isopen(conn.socket)
-            conn.in_transaction = false
-            conn.transaction_depth = 0
-            empty!(conn.transaction_savepoints)
+            reset_transaction!(conn)
             disconnected()
+        end
+        begin_state = conn.deferred_begin.state
+        if begin_state in (API.BEGIN_PENDING, API.BEGIN_FAILED)
+            # the server has no transaction: nothing ran in this one
+            reset_transaction!(conn)
+            begin_state == API.BEGIN_FAILED &&
+                throw(PostgresInterfaceError("cannot commit: the transaction's BEGIN failed"))
+            return conn
         end
         checkconn(conn)
         if conn.transaction_depth == 1
@@ -1238,9 +1357,7 @@ function commit(conn::Connection)
                     execute_simple(conn, "RELEASE SAVEPOINT $savepoint"; expected_tag="RELEASE")
                 end
             finally
-                conn.in_transaction = false
-                conn.transaction_depth = 0
-                empty!(conn.transaction_savepoints)
+                reset_transaction!(conn)
             end
         else
             # Release SAVEPOINT for nested transaction
@@ -1262,12 +1379,15 @@ the enclosing savepoint).
 function rollback(conn::Connection)
     @lock conn.lock begin
         !conn.in_transaction && throw(PostgresInterfaceError("no transaction in progress"))
+        abort_unknown_begin!(conn)
         # as in commit: a dead session already ended the transaction
         if !isopen(conn.socket)
-            conn.in_transaction = false
-            conn.transaction_depth = 0
-            empty!(conn.transaction_savepoints)
+            reset_transaction!(conn)
             disconnected()
+        end
+        if conn.deferred_begin.state in (API.BEGIN_PENDING, API.BEGIN_FAILED)
+            reset_transaction!(conn)
+            return conn
         end
         checkconn(conn)
         if conn.transaction_depth == 1
@@ -1284,9 +1404,7 @@ function rollback(conn::Connection)
                     execute_simple(conn, "RELEASE SAVEPOINT $savepoint"; expected_tag="RELEASE")
                 end
             finally
-                conn.in_transaction = false
-                conn.transaction_depth = 0
-                empty!(conn.transaction_savepoints)
+                reset_transaction!(conn)
             end
         else
             # Rollback to SAVEPOINT for nested transaction
@@ -1314,11 +1432,12 @@ function rollback_for_failed_transaction!(conn::Connection)
 end
 
 """
-    Postgres.transaction(f, conn; mode="")
+    Postgres.transaction(f, conn; mode="", defer_begin=false)
 
 Run `f(conn)` inside a transaction: committed if `f` returns normally, rolled
 back if it throws. Nested calls use savepoints. Returns `f`'s result. `mode`
-sets the transaction's isolation level or access, as for
+sets the transaction's isolation level or access, and `defer_begin=true` sends
+`BEGIN` together with the first statement, as for
 [`start_transaction`](@ref Postgres.start_transaction).
 
 A transaction already opened with raw SQL (`execute(conn, "BEGIN")`) is
@@ -1330,8 +1449,8 @@ of their transaction.
         DBInterface.execute(conn, "INSERT INTO t VALUES (1)")
     end
 """
-function transaction(f::F, conn::Connection; mode::AbstractString="") where {F}
-    start_transaction(conn; mode)
+function transaction(f::F, conn::Connection; mode::AbstractString="", defer_begin::Bool=false) where {F}
+    start_transaction(conn; mode, defer_begin)
     try
         result = f(conn)
         commit(conn)
@@ -1342,8 +1461,8 @@ function transaction(f::F, conn::Connection; mode::AbstractString="") where {F}
     end
 end
 
-function DBInterface.transaction(f::F, conn::Connection; mode::AbstractString="") where {F}
-    start_transaction(conn; mode)
+function DBInterface.transaction(f::F, conn::Connection; mode::AbstractString="", defer_begin::Bool=false) where {F}
+    start_transaction(conn; mode, defer_begin)
     try
         result = f()
         commit(conn)
@@ -1526,7 +1645,7 @@ include("scoped.jl")
         "Error, Notification, PostgresRange, AbstractPostgresStyle, PostgresStyle, " *
         "query_logging_enabled, query_logger, notice_callback, notification_callback, parse_dsn, " *
         "validate_dsn, ConnectionParameterError, " *
-        "transaction, @transaction, start_transaction, commit, rollback, in_transaction, " *
+        "transaction, @transaction, start_transaction, commit, rollback, in_transaction, transaction_status, " *
         "cursor, Batch, BatchResult, queue!, run!, execute_script, copy_from, copy_to, load!, listen!, unlisten!, notify!, wait_for_notification, " *
         "register_type!, register_enum!, register_composite!, register_range!, " *
         "command_tag, rows_affected, cancel_query!, escape_identifier, escape_literal, " *

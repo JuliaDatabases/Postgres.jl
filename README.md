@@ -173,6 +173,9 @@ DBInterface.close!(conn)
 
 Nested transactions are implemented with savepoints.
 
+`Postgres.transaction(f, conn; defer_begin=true)` sends `BEGIN` together with the first
+statement, which saves a round trip.
+
 ## COPY protocol
 
 ```julia

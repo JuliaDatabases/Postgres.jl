@@ -543,6 +543,7 @@ include("connect_timeout_fake_server.jl")
 include("execute_script_fake_server.jl")
 include("executemany.jl")
 include("batch.jl")
+include("deferred_begin.jl")
 include("notification_deadlines.jl")
 include("read_timeout_fake_server.jl")
 include("trim_compile_tests.jl")
@@ -562,7 +563,7 @@ include("scoped_tests.jl")
                 :Error, :Notification, :PostgresRange, :AbstractPostgresStyle, :PostgresStyle,
                 :query_logging_enabled, :query_logger, :notice_callback, :notification_callback, :parse_dsn,
                 :validate_dsn, :ConnectionParameterError,
-                :transaction, Symbol("@transaction"), :start_transaction, :commit, :rollback, :in_transaction,
+                :transaction, Symbol("@transaction"), :start_transaction, :commit, :rollback, :in_transaction, :transaction_status,
                 :cursor, :execute_script, :copy_from, :copy_to, :load!, :listen!, :unlisten!, :notify!, :wait_for_notification,
                 :register_type!, :register_enum!, :register_composite!, :register_range!,
                 :command_tag, :rows_affected, :cancel_query!, :escape_identifier, :escape_literal,
@@ -1225,6 +1226,7 @@ include("scoped_tests.jl")
     test_execute_script_fake_server()
     test_executemany_protocol()
     test_batch_fake_server()
+    test_deferred_begin_fake_server()
     test_notification_deadlines()
     test_notification_tls_deadlines()
     test_scoped_unit()
@@ -1241,6 +1243,7 @@ include("scoped_tests.jl")
             try
                 test_executemany(conn)
                 test_batch(cfg)
+                test_deferred_begin(cfg)
                 test_typed_read_compatibility(conn)
                 test_scoped_database(cfg)
                 run_postgres_trim_compile_tests(cfg)

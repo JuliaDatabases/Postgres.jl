@@ -173,7 +173,7 @@ end
 
 function run_statements!(batch::Batch)
     conn, statements = batch.conn, batch.statements
-    checkconn(conn)
+    checkconn(conn; carries_begin=true)
     batch.prepare && conn.statement_cache_maxsize > 0 && name_statements!(conn, statements)
     # Each Sync can commit. Keep multiple groups together and pin the
     # backend across a separate Describe and Bind on a transaction pooler.
@@ -229,6 +229,7 @@ end
 
 function write_and_read!(batch::Batch, range::UnitRange{Int}, describe_only::Bool)
     conn, statements = batch.conn, batch.statements
+    deferred = conn.deferred_begin
     buf = IOBuffer()
     for i in range
         write_statement!(buf, statements[i], conn.debug, describe_only)
@@ -237,7 +238,8 @@ function write_and_read!(batch::Batch, range::UnitRange{Int}, describe_only::Boo
     socket = conn.socket
     socket.ready_status = 0 # only a new ReadyForQuery permits reuse
     try
-        API.write_all(socket, take!(buf))
+        API.write_segment(socket, take!(buf), deferred)
+        API.read_begin!(conn.style, socket, conn.debug, conn.server_parameters, deferred)
         for i in range
             read_statement!(conn, statements[i], describe_only)
         end
